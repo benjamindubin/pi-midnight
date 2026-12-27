@@ -58,6 +58,8 @@ const MESSAGES = {
     "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
   test_pool_job_ok: "ok   {seconds}s {name}",
   test_pool_job_skipped_check: "     {name}: {line}",
+  test_pool_skipped_test: "skipped test: {test} ({reason})",
+  test_pool_skipped_no_reason: "no reason given",
   test_pool_job_fail: "FAIL {seconds}s {name} ({outcome})",
   test_pool_job_output_header: "=== {name} failed ({outcome}) in {seconds}s ===",
   test_pool_leftovers_files: "Temporary files left by {name} ({outcome}): {files}",
@@ -158,6 +160,8 @@ sys.argv = ["python -m unittest", "-v", sys.argv[2]]
 result = unittest.main(module=None, argv=sys.argv, testLoader=Once(), exit=False).result
 for key, count in repeats.items():
     print("test-pool-repeat " + json.dumps([*key, count]), file=sys.stderr)
+for skipped, reason in result.skipped:
+    print("test-pool-skip " + json.dumps([skipped.id(), str(reason)]), file=sys.stderr)
 if not result.wasSuccessful():
     sys.exit(1)
 if result.testsRun == 0 and not result.skipped and not repeats and sys.version_info >= (3, 12):
@@ -181,6 +185,35 @@ function exitAfterFlush(code) {
 
 // Lines a passing job prints when it skipped a checker that is not installed, so a green run still shows them.
 const SKIPPED_CHECK_RE = /^(?:check: )?skipped: /i;
+
+// What names a skipped test: node's spec output, a line from UNITTEST_ONCE, and the line of a pool inside this one.
+const NODE_SKIP_RE = /^\s*﹣ (.+) \(\d+(?:\.\d+)?ms\) # (.*)$/;
+const PY_SKIP_RE = /^test-pool-skip (\[.*\])$/;
+const POOL_SKIP_RE = /^ {5}(\S.*: skipped test: .+)$/;
+
+/**
+ * One line for each test that a job skipped, with the reason it gave.
+ * @param {string} kind @param {string} output @returns {string[]}
+ */
+function skippedTests(kind, output) {
+  /** @param {string} test @param {string} reason */
+  const named = (test, reason) => {
+    const said = reason.replace(/\s+/g, " ").trim();
+    return fmt("test_pool_skipped_test", { test, reason: said || fmt("test_pool_skipped_no_reason") });
+  };
+  return output.split(/\r?\n/).flatMap((line) => {
+    const node = kind === "node-test" && NODE_SKIP_RE.exec(line);
+    // Node says SKIP in the reason's place when there is none.
+    if (node) return [named(node[1], node[2] === "SKIP" ? "" : node[2])];
+    const py = kind === "unittest" && PY_SKIP_RE.exec(line);
+    if (py) {
+      const [test, reason] = JSON.parse(py[1]);
+      return [named(test, reason)];
+    }
+    const inner = kind === "command" && POOL_SKIP_RE.exec(line);
+    return inner ? [inner[1]] : [];
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Internal job leader mode
@@ -991,10 +1024,25 @@ function resolveWorkerBudget(repoRoot, stdio) {
   return { leased: hasValidLease, leasedCores, workerLimit };
 }
 
-function loadDurationsCache(repoRoot) {
-  const cachePath = join(repoRoot, ".test-cache", "durations.json");
+// Where job times are kept: in this checkout, and beside the saved passes for every checkout of the repository on this
+// computer, because a check runs the suite in a new checkout each time.
+function durationFiles(repoRoot, stdio) {
+  const files = [join(repoRoot, ".test-cache", "durations.json")];
+  const folder = recordsFolder();
+  const env = { ...process.env };
+  for (const k of FORBIDDEN_GIT_ENV) delete env[k];
+  const origin =
+    folder === null
+      ? null
+      : spawnSync("git", ["-C", repoRoot, "config", "remote.origin.url"], { env, encoding: "utf8", stdio });
+  const named = origin?.status === 0 ? origin.stdout.trim().match(/([\w.-]+)[/:]([\w.-]+?)(?:\.git)?\/?$/) : null;
+  if (named) files.push(join(folder, "durations", `${named[1]}__${named[2]}.json`));
+  return files;
+}
+
+function readDurations(path) {
   try {
-    const data = JSON.parse(readFileSync(cachePath, "utf8"));
+    const data = JSON.parse(readFileSync(path, "utf8"));
     if (!isPlainObject(data)) return {};
     const clean = {};
     for (const [k, v] of Object.entries(data)) {
@@ -1006,17 +1054,16 @@ function loadDurationsCache(repoRoot) {
   }
 }
 
-function saveDurationsCache(repoRoot, existing, updates) {
+function saveDurations(path, updates) {
   if (Object.keys(updates).length === 0) return;
-  const cacheDir = join(repoRoot, ".test-cache");
-  const cachePath = join(cacheDir, "durations.json");
-  const tmpPath = join(cacheDir, `.durations.${process.pid}.tmp`);
+  const folder = dirname(path);
+  const tmpPath = join(folder, `.durations.${process.pid}.tmp`);
   try {
-    mkdirSync(cacheDir, { recursive: true });
-    const merged = { ...existing, ...updates };
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const merged = { ...readDurations(path), ...updates };
     writeFileSync(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
     chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, cachePath);
+    renameSync(tmpPath, path);
   } catch {
     try {
       unlinkSync(tmpPath);
@@ -1786,7 +1833,8 @@ async function main(stopState) {
   const savedJobs = [...savedRegular, ...selectedFinally.filter((j) => !finallyJobs.includes(j))];
   const nothingToRun = savedJobs.length > 0 && regularJobs.length === 0 && finallyJobs.length === 0;
   const { leased, leasedCores, workerLimit } = resolveWorkerBudget(REPO_ROOT, stdio);
-  const savedDurations = loadDurationsCache(REPO_ROOT);
+  const durations = durationFiles(REPO_ROOT, stdio);
+  const savedDurations = Object.assign({}, ...durations.map(readDurations));
 
   // Prepare private run directories inside runRoot.
   // What the run root holds before the pool adds to it, such as folders script/test made.
@@ -1851,9 +1899,11 @@ async function main(stopState) {
     }
   };
 
-  // Base isolated environment (strip GIT_* and NODE_TEST_CONTEXT).
+  // Base isolated environment (strip GIT_*, NODE_TEST_CONTEXT and the marks of a delegated run, which belong to whoever
+  // runs the tests, such as a subagent).
   const baseEnv = { ...process.env };
   for (const k of FORBIDDEN_GIT_ENV) delete baseEnv[k];
+  for (const k of Object.keys(baseEnv)) if (k.startsWith("PI_DELEGATED_RUN")) delete baseEnv[k];
   delete baseEnv.NODE_TEST_CONTEXT;
   // A pool that a job starts saves its own passes only when that job asks it to.
   baseEnv.TEST_RECORDS_DIR = "";
@@ -2034,7 +2084,7 @@ async function main(stopState) {
         const skippedChecks = passed ? output.split(/\r?\n/).filter((line) => SKIPPED_CHECK_RE.test(line)) : [];
         if (passed) {
           process.stdout.write(`${fmt("test_pool_job_ok", { seconds: sec, name: job.name })}\n`);
-          for (const line of skippedChecks) {
+          for (const line of [...skippedChecks, ...skippedTests(job.kind, output)]) {
             process.stdout.write(`${fmt("test_pool_job_skipped_check", { name: job.name, line })}\n`);
           }
         } else {
@@ -2268,7 +2318,7 @@ async function main(stopState) {
     for (const rec of ranList) {
       if (rec.passed) updates[rec.job.name] = Math.round(rec.elapsedMs / 10) / 100;
     }
-    saveDurationsCache(REPO_ROOT, savedDurations, updates);
+    for (const path of durations) saveDurations(path, updates);
   }
 
   // Aggregate counters and print summary.
