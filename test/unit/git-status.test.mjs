@@ -1960,6 +1960,12 @@ test("a link does not bring in the Git of a folder you do not trust", async () =
   symlinkSync(join(git.bin, "git"), join(linked, "git"));
   // Whoever writes to the folder chooses where this link ends.
   symlinkSync(elsewhere.bin, join(dir, "out"));
+  // The system goes through the link first and then up, to deep/bin. Read as text, the entry would be bin beside it.
+  const up = join(root, `up${made}`);
+  for (const folder of ["deep/end", "deep/bin", "bin"]) mkdirSync(join(up, folder), { recursive: true });
+  symlinkSync(join(up, "deep/end"), join(up, "link"));
+  symlinkSync(join(git.bin, "git"), join(up, "deep/bin/git"));
+  symlinkSync(realGit, join(up, "bin/git"));
   const branches = [];
   const chosen = [];
   for (const [what, folder, path] of [
@@ -1968,6 +1974,7 @@ test("a link does not bring in the Git of a folder you do not trust", async () =
     ["both by a link", opened, join(opened, "bin")],
     ["a git outside that is a link into the folder", dir, linked],
     ["an entry inside that leads out of the folder", dir, join(dir, "out")],
+    ["an entry that goes up after a link", dir, `${up}/link/../bin`],
   ]) {
     branches.push((await readWith(folder, [path]))?.branch);
     if ([git, elsewhere].map((one) => one.started()).includes(true)) chosen.push(what);
@@ -1979,9 +1986,12 @@ test("a link does not bring in the Git of a folder you do not trust", async () =
 test("in a subfolder of a repository you do not trust, the whole repository cannot supply Git", async () => {
   const dir = repository();
   const opened = join(dir, "packages/one");
-  // Git takes no empty .git folder for a repository, so the top folder is further up.
+  // Git takes neither of these for a repository, so the top folder is further up.
   mkdirSync(join(dir, "packages/.git"), { recursive: true });
-  mkdirSync(opened);
+  writeFileSync(join(dir, "packages/.git/HEAD"), "ref: refs/heads/other\n");
+  mkdirSync(join(opened, ".git/objects"), { recursive: true });
+  mkdirSync(join(opened, ".git/refs"));
+  writeFileSync(join(opened, ".git/HEAD"), "no branch\n");
   const git = standIn(join(dir, "node_modules/.bin"));
   for (const [what, trusts] of /** @type {[string, (folder: string) => boolean][]} */ ([
     ["no trust", trusting()],
@@ -2001,6 +2011,13 @@ test("in a subfolder of a repository you do not trust, the whole repository cann
   const other = standIn(join(tree, "bin"));
   assert.equal((await readWith(join(tree, "inside"), [other.bin]))?.branch, "side");
   assert.ok(!other.started(), "the worktree's git started");
+
+  // A repository without working files has no .git: its top folder is the Git folder itself.
+  const bare = join(root, `bare${made}`);
+  execFileSync(realGit, ["init", "-q", "--bare", "-b", "main", bare]);
+  const third = standIn(join(bare, "bin"));
+  assert.equal((await readWith(join(bare, "refs"), [third.bin]))?.branch, "main");
+  assert.ok(!third.started(), "the git of the repository without working files started");
 });
 
 test("a folder you trust supplies Git through PATH as in a terminal", async () => {

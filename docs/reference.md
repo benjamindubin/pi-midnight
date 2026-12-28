@@ -96,7 +96,7 @@ Until you trust the folder with `/trust`, pi-midnight also skips each entry insi
 
 When no entry that counts holds Git, the status line leaves the branch out. This can happen when you open a large folder such as your home folder without trusting it. Everything below it is then inside, also `~/.local/bin` or a Homebrew in your home folder. If your only Git is there, the branch does not show until you trust the folder.
 
-pi-midnight finds the top folder without starting Git: it is the nearest folder, from the one you open upward, that holds a `.git`. Entries further up still count. So in a submodule, the `node_modules/.bin` of the repository around it counts. A top folder that only `GIT_WORK_TREE` or the setting `core.worktree` names is not found this way. A program outside the folder that itself starts one inside it is not noticed either.
+pi-midnight finds the top folder without starting Git: it is the nearest folder, from the one you open upward, that holds a complete Git repository. When it cannot tell, it takes a higher folder. Entries further up still count. So in a submodule, the `node_modules/.bin` of the repository around it counts. A top folder that only `GIT_WORK_TREE` or the setting `core.worktree` names is not found this way. A program outside the folder that itself starts one inside it is not noticed either.
 
 Git starts in `/` and goes to the folder from there. Of your environment it gets only these variables:
 
