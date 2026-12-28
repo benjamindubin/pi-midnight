@@ -35,7 +35,7 @@ Setup asks before changing [VS Code colors, font, box drawing or terminal titles
 
 ### Install without cloning
 
-On GitHub, open [Releases](https://github.com/benjamindubin/pi-midnight/releases) and download the source archive for [`v1.2.0`](https://github.com/benjamindubin/pi-midnight/releases/tag/v1.2.0) rather than the `main` branch, which may hold unreleased code. Extract it, run `script/setup` in that folder and keep the folder in place.
+On GitHub, open [Releases](https://github.com/benjamindubin/pi-midnight/releases) and download the source archive for [`v1.2.1`](https://github.com/benjamindubin/pi-midnight/releases/tag/v1.2.1) rather than the `main` branch, which may hold unreleased code. Extract it, run `script/setup` in that folder and keep the folder in place.
 
 ## Use
 
