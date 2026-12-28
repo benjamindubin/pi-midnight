@@ -1986,12 +1986,12 @@ test("a link does not bring in the Git of a folder you do not trust", async () =
 test("in a subfolder of a repository you do not trust, the whole repository cannot supply Git", async () => {
   const dir = repository();
   const opened = join(dir, "packages/one");
-  // Git takes neither of these for a repository, so the top folder is further up.
+  // Git takes neither of these for a repository: one has no objects, and the other names a place that is not there.
   mkdirSync(join(dir, "packages/.git"), { recursive: true });
   writeFileSync(join(dir, "packages/.git/HEAD"), "ref: refs/heads/other\n");
-  mkdirSync(join(opened, ".git/objects"), { recursive: true });
-  mkdirSync(join(opened, ".git/refs"));
-  writeFileSync(join(opened, ".git/HEAD"), "no branch\n");
+  for (const name of ["objects", "refs"]) mkdirSync(join(opened, ".git", name), { recursive: true });
+  writeFileSync(join(opened, ".git/HEAD"), "ref: refs/heads/other\n");
+  writeFileSync(join(opened, ".git/commondir"), "nowhere\n");
   const git = standIn(join(dir, "node_modules/.bin"));
   for (const [what, trusts] of /** @type {[string, (folder: string) => boolean][]} */ ([
     ["no trust", trusting()],
@@ -2011,6 +2011,12 @@ test("in a subfolder of a repository you do not trust, the whole repository cann
   const other = standIn(join(tree, "bin"));
   assert.equal((await readWith(join(tree, "inside"), [other.bin]))?.branch, "side");
   assert.ok(!other.started(), "the worktree's git started");
+
+  // A repository inside another one, such as a submodule: npm adds the entries of the outer one too.
+  const inner = join(dir, "inner");
+  execFileSync(realGit, ["init", "-q", "-b", "within", inner]);
+  assert.equal((await readWith(inner, [git.bin], trusting(inner)))?.branch, "within");
+  assert.ok(!git.started(), "the outer repository's git started");
 
   // A repository without working files has no .git: its top folder is the Git folder itself.
   const bare = join(root, `bare${made}`);
