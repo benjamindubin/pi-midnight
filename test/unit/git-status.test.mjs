@@ -19,7 +19,7 @@ import {
 } from "node:fs";
 import promises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { after, before, test } from "node:test";
 import { parsePorcelain, readGitStatus } from "../../lib/git.mjs";
 import { exited } from "../helpers/processes.mjs";
@@ -565,8 +565,10 @@ test("Git gets only the known variables, and starts outside the opened folder", 
     XDG_CONFIG_HOME: join(root, "no config here"),
     SUDO_UID: "501",
   };
+  // Folders that every computer has. One that is missing is left out too.
+  const system = "/usr/bin:/bin";
   const lists = {
-    PATH: `./node_modules/.bin:${bin}::${process.env.PATH}:.`,
+    PATH: `./node_modules/.bin:${bin}::${system}:/no such/bin:.`,
     LD_LIBRARY_PATH: "/no such/a;.:/no such/b:relative:",
     DYLD_LIBRARY_PATH: ":/no such/c:.",
   };
@@ -628,7 +630,7 @@ test("Git gets only the known variables, and starts outside the opened folder", 
         assert.equal(dirname(got.GIT_DIR), realpathSync("/tmp"));
         assert.ok(!existsSync(got.GIT_DIR), "the repository of our own is gone");
       }
-      assert.equal(got.PATH, `${bin}:${(process.env.PATH ?? "").split(":").filter(isAbsolute).join(":")}`, command);
+      assert.equal(got.PATH, `${bin}:${system}`, command);
       assert.equal(got.LD_LIBRARY_PATH, "/no such/a:/no such/b", command);
       assert.equal(got.DYLD_LIBRARY_PATH, process.platform === "darwin" ? undefined : "/no such/c", command);
     }
@@ -1201,7 +1203,6 @@ test("what fails leaves the branch alone, and Git never compares in the folder i
   const alone = { ...parsePorcelain("# branch.head main\n"), unread: true };
   const path = process.env.PATH;
   try {
-    let n = 0;
     for (const [when, shown] of /** @type {[string, any][]} */ ([
       ["--version", alone],
       ["config", alone],
@@ -1213,7 +1214,7 @@ test("what fails leaves the branch alone, and Git never compares in the folder i
       ["*", undefined],
     ])) {
       fails(when);
-      process.env.PATH = `${bin}:${path}:/n${++n}`; // The version is remembered for each PATH.
+      process.env.PATH = `${bin}:${path}`;
       assert.deepEqual(await readGitStatus(dir), shown, `${when} fails`);
     }
     process.env.PATH = join(root, "no such folder");
@@ -1621,10 +1622,10 @@ test("nothing of our own repository stays after a reading", async () => {
 });
 
 /**
- * Reads a folder without trust and tells where our own repository was then. A stand-in for Git writes it down.
- * @param {string} folder @param {Record<string, string>} env
+ * Reads a folder the safe way and tells where our own repository was then. A stand-in for Git writes it down.
+ * @param {string} folder @param {Record<string, string>} env @param {(folder: string) => boolean} [trusts]
  */
-async function placeOfOwn(folder, env) {
+async function placeOfOwn(folder, env, trusts) {
   const [bin, seen] = [join(root, `place${++made}`), join(root, `place${made}.txt`)];
   mkdirSync(bin);
   writeFileSync(
@@ -1632,7 +1633,7 @@ async function placeOfOwn(folder, env) {
     `#!/bin/sh\ncase "$*" in *ignore-submodules*) echo "$GIT_DIR" > "${seen}" ;; esac\nexec "${realGit}" "$@"\n`,
   );
   chmodSync(join(bin, "git"), 0o755);
-  const status = await withEnv({ ...env, PATH: `${bin}:${process.env.PATH}` }, () => readGitStatus(folder));
+  const status = await withEnv({ ...env, PATH: `${bin}:${process.env.PATH}` }, () => readGitStatus(folder, trusts));
   const place = readFileSync(seen, "utf8").trim();
   assert.ok(!existsSync(place), "it is gone after the reading");
   return { place: join(realpathSync(dirname(place)), basename(place)), status };
@@ -1807,15 +1808,14 @@ test("when /tmp lies in the opened repository too, your temporary folder is used
   writeFileSync(join(dir, ".git/info/exclude"), `/*\n!/${basename(temporary)}\n`);
   git(dir, "rm", "-rq", "--cached", ".");
   git(dir, "commit", "-qm", "empty");
-  const { place, status } = await placeOfOwn(top, {
-    GIT_DIR: join(dir, ".git"),
-    GIT_WORK_TREE: top,
-    TMPDIR: temporary,
-  });
+  // The stand-in for Git can lie in /tmp too, so /tmp is trusted. The Git folder is not, so the reading is the safe one.
+  const trusts = (/** @type {string} */ folder) => folder === top;
+  const where = { GIT_DIR: join(dir, ".git"), GIT_WORK_TREE: top };
+  const { place, status } = await placeOfOwn(top, { ...where, TMPDIR: temporary }, trusts);
   assert.equal(dirname(place), temporary);
   assert.deepEqual([status?.unread, status?.untracked], [false, 0]);
-  const none = { GIT_DIR: join(dir, ".git"), GIT_WORK_TREE: top, TMPDIR: join(temporary, "missing") };
-  assert.equal(dirname((await placeOfOwn(top, none)).place), top, "there is only /tmp");
+  const none = { ...where, TMPDIR: join(temporary, "missing") };
+  assert.equal(dirname((await placeOfOwn(top, none, trusts)).place), top, "there is only /tmp");
 });
 
 test("a Pi that ends during a reading leaves no Git and no folder behind", async () => {
@@ -1899,4 +1899,148 @@ test("a folder outside any repository has no status", async () => {
   const dir = join(root, "plain folder");
   mkdirSync(dir);
   assert.equal(await readGitStatus(dir), undefined);
+});
+
+/**
+ * Puts a stand-in for Git in a folder. It leaves a mark when it starts, and then does what Git does.
+ * @param {string} bin @param {string} [body]
+ */
+function standIn(bin, body = `exec "${realGit}" "$@"`) {
+  mkdirSync(bin, { recursive: true });
+  const mark = join(root, `mark${++made}`);
+  writeFileSync(join(bin, "git"), `#!/bin/sh\necho x >> "${mark}"\n${body}\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  /** Whether it started since the last time this was asked. */
+  const started = () => {
+    const did = existsSync(mark);
+    rmSync(mark, { force: true });
+    return did;
+  };
+  return { bin, started };
+}
+/** Reads a folder with these entries before the others on PATH. @param {string} dir @param {string[]} entries @param {(folder: string) => boolean} [trusts] */
+const readWith = (dir, entries, trusts) =>
+  withEnv({ PATH: [...entries, process.env.PATH].join(":") }, () => readGitStatus(dir, trusts));
+
+test("a folder you do not trust cannot supply Git through an absolute PATH entry", async () => {
+  const dir = repository();
+  for (const bin of [join(dir, "node_modules/.bin"), dir]) {
+    const git = standIn(bin);
+    const shown = await readWith(dir, [bin]);
+    assert.ok(!git.started(), `the folder's own git started: ${bin}`);
+    assert.equal(shown?.branch, "main", "the next Git on PATH gives the branch");
+  }
+});
+
+test("Git gets a PATH without the entries of a folder you do not trust", async () => {
+  const dir = repository();
+  const [inside, seen] = [join(dir, "bin"), join(root, `seen${++made}`)];
+  mkdirSync(inside);
+  const outside = standIn(join(root, `outside${made}`), `echo "$PATH" >> "${seen}"\nexec "${realGit}" "$@"`);
+  // Someone could still make this one during the reading.
+  const missing = join(dir, "not yet");
+  const nowhere = join(root, "nowhere");
+  assert.equal((await readWith(dir, [inside, missing, nowhere, outside.bin]))?.unread, false);
+  const given = readFileSync(seen, "utf8").trim().split("\n");
+  assert.deepEqual(
+    given.filter((path) => path.split(":").some((entry) => [inside, missing, nowhere].includes(entry))),
+    [],
+  );
+  assert.ok(given.every((path) => path.split(":").includes(outside.bin)));
+});
+
+test("a link does not bring in the Git of a folder you do not trust", async () => {
+  const dir = repository();
+  const git = standIn(join(dir, "bin"));
+  const elsewhere = standIn(join(root, `elsewhere${++made}`));
+  const [entry, opened, linked] = ["entry", "opened", "linked"].map((name) => join(root, `${name}${made}`));
+  symlinkSync(git.bin, entry);
+  symlinkSync(dir, opened);
+  mkdirSync(linked);
+  symlinkSync(join(git.bin, "git"), join(linked, "git"));
+  // Whoever writes to the folder chooses where this link ends.
+  symlinkSync(elsewhere.bin, join(dir, "out"));
+  const branches = [];
+  const chosen = [];
+  for (const [what, folder, path] of [
+    ["an entry outside that leads into the folder", dir, entry],
+    ["the folder opened by a link, the entry by its real path", opened, realpathSync(git.bin)],
+    ["both by a link", opened, join(opened, "bin")],
+    ["a git outside that is a link into the folder", dir, linked],
+    ["an entry inside that leads out of the folder", dir, join(dir, "out")],
+  ]) {
+    branches.push((await readWith(folder, [path]))?.branch);
+    if ([git, elsewhere].map((one) => one.started()).includes(true)) chosen.push(what);
+  }
+  assert.deepEqual(chosen, [], "the folder chose the git");
+  assert.deepEqual([...new Set(branches)], ["main"]);
+});
+
+test("in a subfolder of a repository you do not trust, the whole repository cannot supply Git", async () => {
+  const dir = repository();
+  const opened = join(dir, "packages/one");
+  // Git takes no empty .git folder for a repository, so the top folder is further up.
+  mkdirSync(join(dir, "packages/.git"), { recursive: true });
+  mkdirSync(opened);
+  const git = standIn(join(dir, "node_modules/.bin"));
+  for (const [what, trusts] of /** @type {[string, (folder: string) => boolean][]} */ ([
+    ["no trust", trusting()],
+    ["trust in the subfolder alone", trusting(opened)],
+  ])) {
+    const shown = await readWith(opened, [git.bin], trusts);
+    assert.ok(!git.started(), `the repository's git started: ${what}`);
+    assert.equal(shown?.branch, "main", what);
+  }
+  await readWith(opened, [git.bin], trusting(dir));
+  assert.ok(git.started(), "with trust in the whole, it counts");
+
+  // The top folder of a linked worktree holds a .git file.
+  const tree = join(root, `w${made}`);
+  execFileSync(realGit, ["-C", dir, "worktree", "add", "-q", "-b", "side", tree]);
+  mkdirSync(join(tree, "inside"));
+  const other = standIn(join(tree, "bin"));
+  assert.equal((await readWith(join(tree, "inside"), [other.bin]))?.branch, "side");
+  assert.ok(!other.started(), "the worktree's git started");
+});
+
+test("a folder you trust supplies Git through PATH as in a terminal", async () => {
+  const dir = repository();
+  const git = standIn(join(dir, "node_modules/.bin"));
+  assert.equal((await readWith(dir, [git.bin], trusting(dir)))?.branch, "main");
+  assert.ok(git.started());
+});
+
+test("a folder beside the opened one still supplies Git, also when its name begins alike", async () => {
+  const dir = repository();
+  const git = standIn(`${dir}-tools`);
+  assert.equal((await readWith(dir, [git.bin]))?.branch, "main");
+  assert.ok(git.started());
+});
+
+test("without a Git outside a folder you do not trust, there is no branch", async () => {
+  const dir = repository();
+  const git = standIn(join(dir, "bin"));
+  await withEnv({ PATH: `${git.bin}:${join(root, "missing")}` }, async () => {
+    assert.equal(await readGitStatus(dir), undefined);
+    assert.ok(!git.started());
+    assert.equal((await readGitStatus(dir, trusting(dir)))?.branch, "main", "with trust, it gives the branch");
+  });
+});
+
+test("two folders read one after the other do not share the version of Git", async () => {
+  // The first folder holds a Git that is too old for the marks. Only the second one may start it.
+  const [one, two] = [repository(), repository()];
+  const old = `[ "$3" = --version ] && { echo "git version 2.20.0"; exit 0; }\nexec "${realGit}" "$@"`;
+  const git = standIn(join(one, "bin"), old);
+  for (const [first, second] of [
+    [one, two],
+    [two, one],
+  ]) {
+    // An entry of its own, so that no version is known yet.
+    const fresh = join(root, `fresh${++made}`);
+    mkdirSync(fresh);
+    const unread = [];
+    for (const dir of [first, second]) unread.push([dir, (await readWith(dir, [git.bin, fresh]))?.unread]);
+    assert.deepEqual(Object.fromEntries(unread), { [one]: false, [two]: true });
+  }
 });

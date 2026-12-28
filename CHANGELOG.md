@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Security:** a folder you had not trusted could supply the `git` that the status line starts, when `PATH` held an absolute entry inside that folder. `npm run` and `npx` add such an entry, `node_modules/.bin`. pi-midnight now skips the entries inside the folder and its repository until you trust it with Pi's `/trust`. If your only Git lies inside a folder you open without trust, such as your home folder, the branch no longer shows there. The [reference](docs/reference.md#what-git-gets-from-your-environment) gives the details. Versions 1.0.0 to 1.2.0 are affected.
+
 ## [1.2.0] - 2026-12-26
 
 - **Security:** someone who could write to the opened folder while pi-midnight read it, for example on a shared or synced folder, could still start a program there. pi-midnight now compares the files in an empty repository of its own, which never knows a program that the folder names. Versions 1.0.0 to 1.1.2 are affected. Update if you open folders that others can change. The [reference](docs/reference.md#git-marks) names the rare cases that stay open.

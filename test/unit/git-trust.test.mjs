@@ -177,3 +177,32 @@ test('"Do not trust" for the folder\'s name on disk holds under another spelling
   await readGitStatus(opened, saved);
   assert.ok(existsSync(ran), "with trust under both names, plain Git reads it");
 });
+
+test("a git inside the folder counts only while a saved /trust decision covers the folder", async () => {
+  const root = tempDir("git-path-");
+  const [dir, agent, ran] = ["project", "agent", "ran"].map((name) => join(root, name));
+  const bin = join(dir, "node_modules/.bin");
+  for (const folder of [agent, bin]) mkdirSync(folder, { recursive: true });
+  execFileSync("git", ["init", "-q", "-b", "main", dir]);
+  const real = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "git"), `#!/bin/sh\necho ran >> '${ran}'\nexec '${real}' "$@"\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  const store = new ProjectTrustStore(agent);
+  const saved = (/** @type {string} */ folder) => store.get(folder) === true;
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    for (const [decision, starts] of [
+      [null, false],
+      [true, true],
+      [false, false],
+    ]) {
+      store.set(dir, decision);
+      rmSync(ran, { force: true });
+      assert.equal((await readGitStatus(dir, saved))?.branch, "main");
+      assert.equal(existsSync(ran), starts, `decision: ${decision}`);
+    }
+  } finally {
+    process.env.PATH = path;
+  }
+});
