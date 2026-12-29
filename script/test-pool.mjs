@@ -26,6 +26,7 @@ import {
 import { availableParallelism, cpus, homedir, hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = resolve(dirname(SELF_PATH), "..");
@@ -52,8 +53,9 @@ const MESSAGES = {
   test_pool_invalid_plan: "Invalid test plan at {path}: {detail}.",
   test_pool_start: "Running {jobs} jobs, {workers} at a time ({cores} checker slots).",
   test_pool_recorded_all:
-    "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago on {host}. Nothing to run. Pass --fresh to run them again.",
+    "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago. Nothing to run. Pass --fresh to run them again.",
   test_pool_recorded_some: "{covered} of {jobs} jobs already passed on this code. Running the other {rest}.",
+  test_pool_not_reused: "Did not reuse the passes saved for this code: {reason}.",
   test_pool_not_added:
     "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
   test_pool_job_ok: "ok   {seconds}s {name}",
@@ -67,6 +69,8 @@ const MESSAGES = {
   test_pool_leftovers_job_folder: "Files left by {name} in its job folder, outside its TMPDIR and HOME: {files}",
   test_pool_leftovers_run_folder: "Files left in the run folder, outside every job's folder: {files}",
   test_pool_leftovers_processes: "Processes left running by {name} after exit: {pids}",
+  test_pool_waiting:
+    "{name} has ended, but processes it started have not: {pids}. Press Ctrl-C again, or send a second stop signal, to end them.",
   test_pool_quiet:
     "Stopped {name}: it reported nothing for {seconds} seconds, so it counts as failed. A program it started may still be running. TEST_QUIET_SECONDS changes this limit, and 0 turns it off.",
   test_pool_expect_short: "Job {name} reported {actual} tests, fewer than the expected {expected}.",
@@ -93,7 +97,8 @@ const MESSAGES = {
 };
 
 // Runs one unittest target as `python -m unittest -v` does, without the classes it imports from another target of the
-// same plan entry. The Python pool holds the same program.
+// same plan entry. Repositories without Node run their tests with a Python version of this file, script/test-pool. It
+// holds the same program.
 const UNITTEST_ONCE = `import json, os, sys, unittest
 from unittest import TestCase, TestLoader
 
@@ -207,8 +212,15 @@ function skippedTests(kind, output) {
     if (node) return [named(node[1], node[2] === "SKIP" ? "" : node[2])];
     const py = kind === "unittest" && PY_SKIP_RE.exec(line);
     if (py) {
-      const [test, reason] = JSON.parse(py[1]);
-      return [named(test, reason)];
+      let fields;
+      try {
+        fields = JSON.parse(py[1]);
+      } catch {
+        return [];
+      }
+      // A test can print such a line too.
+      if (fields.length !== 2 || !fields.every((field) => typeof field === "string")) return [];
+      return [named(fields[0], fields[1])];
     }
     const inner = kind === "command" && POOL_SKIP_RE.exec(line);
     return inner ? [inner[1]] : [];
@@ -306,6 +318,7 @@ function runLeader(args) {
 
   const childPgid = child.pid;
   let stopRequested = false;
+  let killed = false;
   let done = false;
   let childExited = false;
   let exitCode = null;
@@ -383,6 +396,7 @@ function runLeader(args) {
         if (sig) signalGroup(sig);
       } else if (line === "KILL") {
         stopRequested = true;
+        killed = true;
         signalGroup("SIGKILL");
       }
       idx = buf.indexOf("\n");
@@ -391,6 +405,7 @@ function runLeader(args) {
   const onParentGone = () => {
     if (done) return;
     stopRequested = true;
+    killed = true;
     signalGroup("SIGKILL");
     if (childExited) {
       waitForGroupDrain();
@@ -453,6 +468,9 @@ function runLeader(args) {
     if (!stopRequested && !quiet && isGroupAlive()) {
       leftoverPids = listGroupPids(childPgid);
       signalGroup("SIGKILL");
+    } else if (stopRequested && !killed && isGroupAlive()) {
+      // A stop gives these processes all the time they need, so the pool says what the run waits for.
+      process.stdout.write(`${JSON.stringify({ waitingPids: listGroupPids(childPgid) })}\n`);
     }
     waitForGroupDrain();
   });
@@ -652,6 +670,7 @@ function loadAndValidatePlan(repoRoot) {
     return { error: "jobs must be a non-empty array", path: planPath };
   }
 
+  // receipt_blockers here and each job's sandbox below are checked only for other programs that read the plan.
   if (
     raw.receipt_blockers !== undefined &&
     (!Array.isArray(raw.receipt_blockers) || !raw.receipt_blockers.every(isSafeRelPath))
@@ -1024,8 +1043,8 @@ function resolveWorkerBudget(repoRoot, stdio) {
   return { leased: hasValidLease, leasedCores, workerLimit };
 }
 
-// Where job times are kept: in this checkout, and beside the saved passes for every checkout of the repository on this
-// computer, because a check runs the suite in a new checkout each time.
+// Where job times are kept: in this checkout, which is the working copy that holds this file, and beside the saved
+// passes for every other working copy of the repository on this computer, such as a new clone or a Git worktree.
 function durationFiles(repoRoot, stdio) {
   const files = [join(repoRoot, ".test-cache", "durations.json")];
   const folder = recordsFolder();
@@ -1037,7 +1056,13 @@ function durationFiles(repoRoot, stdio) {
       : spawnSync("git", ["-C", repoRoot, "config", "remote.origin.url"], { env, encoding: "utf8", stdio });
   const named = origin?.status === 0 ? origin.stdout.trim().match(/([\w.-]+)[/:]([\w.-]+?)(?:\.git)?\/?$/) : null;
   if (named) files.push(join(folder, "durations", `${named[1]}__${named[2]}.json`));
-  return files;
+  return files.map((path) => ({ path, base: existingFolder(path) }));
+}
+
+// The closest folder above a path that is there now.
+function existingFolder(path) {
+  const parent = dirname(path);
+  return parent === path || existsSync(parent) ? parent : existingFolder(parent);
 }
 
 function readDurations(path) {
@@ -1054,8 +1079,9 @@ function readDurations(path) {
   }
 }
 
-function saveDurations(path, updates) {
-  if (Object.keys(updates).length === 0) return;
+function saveDurations({ path, base }, updates) {
+  // A folder that was there at the start and is gone now was removed on purpose, so it stays away.
+  if (Object.keys(updates).length === 0 || !existsSync(base)) return;
   const folder = dirname(path);
   const tmpPath = join(folder, `.durations.${process.pid}.tmp`);
   try {
@@ -1219,18 +1245,8 @@ function removeLinkSafe(targetPath) {
   if (st.isSymbolicLink() || !st.isDirectory()) {
     try {
       unlinkSync(targetPath);
-    } catch (err) {
-      if (err && err.code !== "ENOENT") {
-        // Restore parent dir write permission if needed and retry once.
-        try {
-          const parent = dirname(targetPath);
-          const pst = lstatSync(parent);
-          chmodSync(parent, (pst.mode & 0o777) | 0o700);
-          unlinkSync(targetPath);
-        } catch {
-          // best effort
-        }
-      }
+    } catch {
+      // Best effort. The folder that holds the target is not the pool's, so its permissions stay as they are.
     }
     return;
   }
@@ -1303,14 +1319,6 @@ function quarantineRemove(path, ident, emptyOnly, label) {
   } catch {
     if (!emptyOnly && folderIdentity(path) === ident) removeLinkSafe(path);
     return null;
-  }
-  if (process.env.TEST_POOL_TEST_SWAP_BEFORE_REMOVE === path) {
-    try {
-      renameSync(path, `${path}-displaced`);
-      mkdirSync(path);
-    } catch {
-      // test-only hook: best effort
-    }
   }
   const moved = join(quarantine, "dir");
   try {
@@ -1405,7 +1413,8 @@ function openCodeReader(repoRoot, stdio) {
   const env = { ...process.env };
   for (const k of FORBIDDEN_GIT_ENV) delete env[k];
   const git = (args, own = {}) => {
-    const command = ["-C", repoRoot, "-c", "core.fsmonitor=false", ...args];
+    // A split index would put its shared part into the repository and delete the part the repository's own index uses.
+    const command = ["-C", repoRoot, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", ...args];
     const r = spawnSync("git", command, { env: { ...env, ...own }, encoding: "utf8", stdio });
     return r.status === 0 ? r.stdout.trim() : null;
   };
@@ -1547,6 +1556,19 @@ function readInputs(inputs, stdio) {
   return { programs, env };
 }
 
+// The version of the python3 on PATH, or "none". On a Mac, /usr/bin/python3 stands in for the one in Apple's developer
+// tools, and starting it without them opens a dialog that asks to install them. It then counts as missing.
+function pythonVersion(stdio) {
+  const read = (command, args) => {
+    const r = spawnSync(command, args, { encoding: "utf8", stdio });
+    return r.status === 0 ? r.stdout.trim() : null;
+  };
+  const found = (process.env.PATH ?? "").split(":").find((folder) => existsSync(join(folder, "python3")));
+  const standIn = found !== undefined && canonicalPath(join(found, "python3")) === "/usr/bin/python3";
+  if (process.platform === "darwin" && standIn && read("xcode-select", ["-p"]) === null) return "none";
+  return read("python3", ["--version"])?.replace(/^Python /, "") ?? "none";
+}
+
 // The saved passes for this checkout, or null when it is not a Git checkout or saving is off.
 function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
   const folder = recordsFolder();
@@ -1560,11 +1582,7 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
     code.close();
     return null;
   }
-  const python = spawnSync("python3", ["--version"], { encoding: "utf8", stdio });
-  const runtimes = {
-    node: process.version.slice(1),
-    python: python.status === 0 ? python.stdout.trim().replace(/^Python /, "") : "none",
-  };
+  const runtimes = { node: process.version.slice(1), python: pythonVersion(stdio) };
   const inputs = planInputs === undefined ? null : readInputs(planInputs, stdio);
   const platform = `${process.platform}-${process.arch}`;
   const host = hostname().split(".")[0];
@@ -1578,7 +1596,8 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
   };
   // A job may install node_modules, so a checkout without it is judged when a pass is saved. A stale .venv never waits.
   const hadPackages = existsSync(join(repoRoot, "node_modules"));
-  let problem = hadPackages ? packagesProblem(repoRoot) : venvProblem(repoRoot);
+  const stale = hadPackages ? packagesProblem(repoRoot) : venvProblem(repoRoot);
+  let problem = stale;
   if (doomed !== undefined) problem = `${folder} is inside ${doomed}, which this run deletes`;
   let waiting = [];
   let unsaved = false;
@@ -1646,6 +1665,8 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
 
   return {
     notAdded: notAdded !== "",
+    // Why the installed packages rule out every saved pass, or null.
+    stale,
     // The saved pass for a job, or null. A pass that skipped tests counts only where the same tests would be skipped.
     find(job) {
       if (job.installed) return null;
@@ -1820,6 +1841,10 @@ async function main(stopState) {
       const found = records.find(j);
       if (found) saved.set(j.name, found);
     }
+    if (records.stale !== null && saved.size > 0) {
+      saved.clear();
+      process.stdout.write(`${fmt("test_pool_not_reused", { reason: records.stale })}\n`);
+    }
     // A job another one waits for may make something that job needs, so it runs beside it.
     const needed = selectedRegular.filter((j) => !saved.has(j.name));
     for (const j of needed) {
@@ -1834,7 +1859,7 @@ async function main(stopState) {
   const nothingToRun = savedJobs.length > 0 && regularJobs.length === 0 && finallyJobs.length === 0;
   const { leased, leasedCores, workerLimit } = resolveWorkerBudget(REPO_ROOT, stdio);
   const durations = durationFiles(REPO_ROOT, stdio);
-  const savedDurations = Object.assign({}, ...durations.map(readDurations));
+  const savedDurations = Object.assign({}, ...durations.map(({ path }) => readDurations(path)));
 
   // Prepare private run directories inside runRoot.
   // What the run root holds before the pool adds to it, such as folders script/test made.
@@ -1864,7 +1889,6 @@ async function main(stopState) {
       jobs: passes.length,
       tests: passes.reduce((sum, r) => sum + countedTests(countersFromWire(r.counts)).count, 0),
       age: fmtAge(Date.now() - Date.parse(last.ended_at)),
-      host: last.host,
     };
     process.stdout.write(`${fmt("test_pool_recorded_all", vars)}\n`);
   } else {
@@ -1879,7 +1903,7 @@ async function main(stopState) {
     );
   }
 
-  const activeLeaders = new Map(); // jobName -> { leader, stdin }
+  const activeLeaders = new Map(); // jobName -> { stdin }
   stopState.onFirstStop = (sig) => {
     for (const entry of activeLeaders.values()) {
       try {
@@ -1939,6 +1963,15 @@ async function main(stopState) {
     return `exit ${code ?? 1}`;
   }
 
+  function parseLeaderLine(line) {
+    try {
+      const said = JSON.parse(line);
+      return isPlainObject(said) ? said : null;
+    } catch {
+      return null;
+    }
+  }
+
   function runOneJob(job, effectiveSlots) {
     return new Promise((resolveJob) => {
       const idx = ++jobCounter;
@@ -1955,12 +1988,23 @@ async function main(stopState) {
         HOME: homeDir,
       };
       if (job.slots > 1) {
-        // Without a lease, a job that may use every slot keeps its own runner's default.
+        // Whoever starts this run may lease it a number of cores with TEST_LEASE_CORES. Without that, a job that may
+        // use every slot keeps its own runner's default.
         if (leased || effectiveSlots < workerLimit) env.TEST_LEASE_CORES = String(effectiveSlots);
         if (!Object.hasOwn(job.env, "TEST_FILES_PER_CORE")) {
           delete env.TEST_FILES_PER_CORE;
         }
       }
+
+      const failUnstarted = (outcome) => {
+        process.stdout.write(`${fmt("test_pool_job_fail", { seconds: fmtSeconds(0), name: job.name, outcome })}\n`);
+        const counters = parseJobCounters("");
+        const rec = { job, passed: false, outcome, elapsedMs: 0, counters, leftovers: [], leftoverPids: [] };
+        results.set(job.name, rec);
+        ranList.push(rec);
+        records?.forget(job.name);
+        resolveJob(rec);
+      };
 
       const envPath = join(jobDir, "env.json");
       try {
@@ -1971,36 +2015,53 @@ async function main(stopState) {
       } catch (error) {
         // Something else holds the name, so it is a leftover and not this job's folder.
         if (!recorded.has(jobDir)) jobFolderNames.delete(`${idx}`);
-        const outcome = `no job folder: ${error.code}`;
-        process.stdout.write(`${fmt("test_pool_job_fail", { seconds: fmtSeconds(0), name: job.name, outcome })}\n`);
-        const counters = parseJobCounters("");
-        const rec = { job, passed: false, outcome, elapsedMs: 0, counters, leftovers: [], leftoverPids: [] };
-        results.set(job.name, rec);
-        ranList.push(rec);
-        records?.forget(job.name);
-        resolveJob(rec);
+        failUnstarted(`no job folder: ${error.code}`);
         return;
       }
 
       const startMs = Date.now();
       const quietSeconds = job.kind === "node-test" ? quietLimit() : 0;
-      const leader = spawn(
-        process.execPath,
-        [SELF_PATH, "--internal-leader", logPath, job.cwd, envPath, `${quietSeconds}`, "--", ...job.argv],
-        {
-          cwd: job.cwd,
-          env: process.env,
-          detached: true,
-          stdio,
-        },
-      );
+      const leaderLost = (error) => failUnstarted(`leader failed: ${error.code}`);
+      let leader;
+      try {
+        leader = spawn(
+          process.execPath,
+          [SELF_PATH, "--internal-leader", logPath, job.cwd, envPath, `${quietSeconds}`, "--", ...job.argv],
+          {
+            cwd: job.cwd,
+            env: process.env,
+            detached: true,
+            stdio,
+          },
+        );
+      } catch (error) {
+        leaderLost(error);
+        return;
+      }
+      if (leader.pid === undefined) {
+        // Node reports most failed starts, such as a missing working folder, in an event instead.
+        leader.once("error", leaderLost);
+        return;
+      }
       leader.stdin.on("error", () => {});
       let leaderOut = "";
+      let parsed = null;
       leader.stdout.setEncoding("utf8");
-      leader.stdout.on("data", (d) => (leaderOut += d));
+      leader.stdout.on("data", (d) => {
+        const lines = (leaderOut + d).split("\n");
+        leaderOut = lines.pop();
+        for (const line of lines) {
+          const said = parseLeaderLine(line);
+          if (said && ("code" in said || "signal" in said)) parsed = said;
+          else if (Array.isArray(said?.waitingPids)) {
+            const pids = said.waitingPids.join(", ");
+            process.stdout.write(`${fmt("test_pool_waiting", { name: job.name, pids })}\n`);
+          }
+        }
+      });
       leader.stderr.resume();
 
-      activeLeaders.set(job.name, { leader, stdin: leader.stdin });
+      activeLeaders.set(job.name, { stdin: leader.stdin });
 
       // If a stop happened concurrently right as we spawned, deliver immediately.
       if (stopState.secondStop) {
@@ -2026,18 +2087,6 @@ async function main(stopState) {
           // ignore
         }
         const elapsedMs = Date.now() - startMs;
-        let parsed = null;
-        try {
-          const line = leaderOut.trim().split("\n").pop();
-          if (line) {
-            const candidate = JSON.parse(line);
-            if (candidate && typeof candidate === "object" && ("code" in candidate || "signal" in candidate)) {
-              parsed = candidate;
-            }
-          }
-        } catch {
-          parsed = null;
-        }
         const reportMissing = parsed === null;
         const code = reportMissing ? (lCode && lCode !== 0 ? lCode : 1) : parsed.code;
         const signal = reportMissing ? lSig : parsed.signal;
@@ -2049,9 +2098,13 @@ async function main(stopState) {
         } catch {
           output = "";
         }
+        // A leader that could not write to the job's log reports why here.
+        if (output === "" && parsed?.spawnError) output = `spawn error: ${parsed.spawnError}\n`;
 
-        if (job.kind === "unittest") repeats.push(...repeatLines(output));
-        const counters = parseJobCounters(output);
+        // A runner may color its lines, so they are read without the color codes. The output is shown as it was.
+        const plain = stripVTControlCharacters(output);
+        if (job.kind === "unittest") repeats.push(...repeatLines(plain));
+        const counters = parseJobCounters(plain);
         const leftovers = listRelativeEntries(tmpDir);
         const quiet = parsed?.quiet === true;
         const rawOutcome = reportMissing
@@ -2081,10 +2134,12 @@ async function main(stopState) {
         }
 
         const sec = fmtSeconds(elapsedMs);
-        const skippedChecks = passed ? output.split(/\r?\n/).filter((line) => SKIPPED_CHECK_RE.test(line)) : [];
+        const skippedChecks = passed
+          ? output.split(/\r?\n/).filter((line) => SKIPPED_CHECK_RE.test(stripVTControlCharacters(line)))
+          : [];
         if (passed) {
           process.stdout.write(`${fmt("test_pool_job_ok", { seconds: sec, name: job.name })}\n`);
-          for (const line of [...skippedChecks, ...skippedTests(job.kind, output)]) {
+          for (const line of [...skippedChecks, ...skippedTests(job.kind, plain)]) {
             process.stdout.write(`${fmt("test_pool_job_skipped_check", { name: job.name, line })}\n`);
           }
         } else {
@@ -2318,7 +2373,7 @@ async function main(stopState) {
     for (const rec of ranList) {
       if (rec.passed) updates[rec.job.name] = Math.round(rec.elapsedMs / 10) / 100;
     }
-    for (const path of durations) saveDurations(path, updates);
+    for (const file of durations) saveDurations(file, updates);
   }
 
   // Aggregate counters and print summary.
@@ -2458,6 +2513,20 @@ if (process.argv[2] === "--internal-leader") {
     }
   }
 
+  // Whoever read the output has gone, as in `script/test | head -n 1`: print nothing more and stop as for SIGTERM.
+  function handleOutputError(err) {
+    if (err.code !== "EPIPE") throw err;
+    for (const stream of [process.stdout, process.stderr]) {
+      stream.write = (_text, written) => {
+        if (written) setImmediate(written);
+        return true;
+      };
+    }
+    if (!stopState.signal) handleStopSignal("SIGTERM");
+  }
+
+  process.stdout.on("error", handleOutputError);
+  process.stderr.on("error", handleOutputError);
   process.on("SIGINT", () => handleStopSignal("SIGINT"));
   process.on("SIGTERM", () => handleStopSignal("SIGTERM"));
   if (process.env.TEST_POOL_HUP_IGNORED === "1") {
