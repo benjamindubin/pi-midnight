@@ -117,3 +117,4 @@ If [uninstall](docs/reference.md#uninstall) reports a change it couldn't undo, f
 These packages work beside pi-midnight. Each is optional: pi-midnight needs none of them, and none of them needs pi-midnight.
 
 - [pi-claude-sub](https://github.com/benjamindubin/pi-claude-sub) lets Pi use a Claude subscription. The model line then shows how much of your Claude plan is left.
+- [home-repo-template](https://github.com/benjamindubin/home-repo-template) creates a home repository for the Pi coding agent, with instructions, skills and pointers to your other repositories. The title of that home's startup report then takes your label color.
