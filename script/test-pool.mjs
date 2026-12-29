@@ -4,9 +4,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
   closeSync,
+  constants,
   copyFileSync,
+  cpSync,
   existsSync,
   fstatSync,
   lstatSync,
@@ -15,6 +18,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmdirSync,
@@ -24,7 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { availableParallelism, cpus, homedir, hostname, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
@@ -55,6 +59,19 @@ const MESSAGES = {
   test_pool_recorded_all:
     "All {jobs} jobs ({tests} tests) already passed on this code, the last one {age} ago. Nothing to run. Pass --fresh to run them again.",
   test_pool_recorded_some: "{covered} of {jobs} jobs already passed on this code. Running the other {rest}.",
+  test_pool_unaffected_all:
+    "{covered} of {jobs} jobs already passed on this code, and {unaffected} more did not run because nothing they read has changed. Nothing to run. To run them now, add --fresh. To run them for every change, set reuse_unaffected to false in script/test-plan.json.",
+  test_pool_unaffected_some:
+    "{covered} of {jobs} jobs already passed on this code, and {unaffected} more did not run because nothing they read has changed. Running the other {rest}. To run them all, add --fresh. To run them for every change, set reuse_unaffected to false in script/test-plan.json.",
+  test_pool_no_footprints: "Did not record what the tests read, so they run again after any change: {reason}.",
+  test_pool_no_clones: "copy-on-write copies from {root} to {path} do not work",
+  test_pool_no_trace: "the access times of files do not show {step} as expected",
+  test_pool_no_copy: "copying the checkout failed ({detail})",
+  test_pool_no_link_copy: "the symbolic link {path} would lead to another place in a copy",
+  test_pool_wrong_footprint:
+    "{name} failed, although nothing it was seen to read has changed since it passed. Until its own file changes, it runs again after any change.",
+  test_pool_mark_not_saved:
+    "{name} failed, although nothing it was seen to read has changed since it passed. The note that makes it run after every change could not be saved ({detail}). Remove the cause. Without that note, only a run with --fresh is sure to include this test.",
   test_pool_not_reused: "Did not reuse the passes saved for this code: {reason}.",
   test_pool_not_added:
     "Some files are new or deleted and not added to Git yet. Run git add first, and this run also counts after the commit.",
@@ -270,6 +287,7 @@ function runLeader(args) {
   const cwd = args[1];
   const envPath = args[2];
   const quietSeconds = sepIdx > 3 ? Number(args[3]) : 0;
+  const copy = sepIdx > 4 ? JSON.parse(args[4]) : null;
   const cmdArgv = args.slice(sepIdx + 1);
 
   let childEnv;
@@ -281,6 +299,17 @@ function runLeader(args) {
     process.stdout.write(`${JSON.stringify({ code: 1, signal: null, spawnError: err.message, leftoverPids: [] })}\n`);
     exitAfterFlush(0);
     return;
+  }
+
+  let untouched = null; // what the job's own copy of the checkout holds before the job starts
+  if (copy !== null) {
+    try {
+      untouched = takeCopy(copy);
+    } catch (err) {
+      process.stdout.write(`${JSON.stringify({ code: 1, signal: null, copyFailed: err.message })}\n`);
+      exitAfterFlush(0);
+      return;
+    }
   }
 
   let logFd;
@@ -364,7 +393,12 @@ function runLeader(args) {
   function finishLeader() {
     if (done) return;
     done = true;
-    process.stdout.write(`${JSON.stringify({ code: exitCode, signal: exitSignal, leftoverPids, quiet })}\n`);
+    let seen = null;
+    if (untouched !== null) {
+      if (exitCode === 0) seen = readSince(copy.to, untouched);
+      emptyCopy(copy.to, untouched);
+    }
+    process.stdout.write(`${JSON.stringify({ code: exitCode, signal: exitSignal, leftoverPids, quiet, seen })}\n`);
     exitAfterFlush(0);
   }
 
@@ -608,7 +642,7 @@ function parseArgs(argv) {
 // Plan loading and semantic validation
 // ---------------------------------------------------------------------------
 
-const ALLOWED_TOP_KEYS = new Set(["schema", "jobs", "receipt_blockers", "inputs"]);
+const ALLOWED_TOP_KEYS = new Set(["schema", "jobs", "receipt_blockers", "inputs", "reuse_unaffected"]);
 const INPUT_NAMES = { programs: /^[A-Za-z0-9][A-Za-z0-9._+-]*$/, env: /^[A-Za-z_][A-Za-z0-9_]*$/ };
 
 function areInputs(value) {
@@ -679,6 +713,9 @@ function loadAndValidatePlan(repoRoot) {
   }
   if (raw.inputs !== undefined && !areInputs(raw.inputs)) {
     return { error: "inputs may hold programs and env, each an array of plain names", path: planPath };
+  }
+  if (raw.reuse_unaffected !== undefined && typeof raw.reuse_unaffected !== "boolean") {
+    return { error: "reuse_unaffected must be true or false", path: planPath };
   }
 
   const entryNames = new Set();
@@ -999,6 +1036,7 @@ function loadAndValidatePlan(repoRoot) {
     path: planPath,
     jobs: expandedJobs,
     inputs: raw.inputs,
+    reuseUnaffected: raw.reuse_unaffected === true,
     entryToExpanded,
     groupExpects,
   };
@@ -1054,9 +1092,15 @@ function durationFiles(repoRoot, stdio) {
     folder === null
       ? null
       : spawnSync("git", ["-C", repoRoot, "config", "remote.origin.url"], { env, encoding: "utf8", stdio });
-  const named = origin?.status === 0 ? origin.stdout.trim().match(/([\w.-]+)[/:]([\w.-]+?)(?:\.git)?\/?$/) : null;
-  if (named) files.push(join(folder, "durations", `${named[1]}__${named[2]}.json`));
+  const name = origin?.status === 0 ? repositoryName(origin.stdout) : null;
+  if (name !== null) files.push(join(folder, "durations", `${name}.json`));
   return files.map((path) => ({ path, base: existingFolder(path) }));
+}
+
+// The last two parts of a repository's address, such as example__tool, or null.
+function repositoryName(origin) {
+  const named = origin.trim().match(/([\w.-]+)[/:]([\w.-]+?)(?:\.git)?\/?$/);
+  return named ? `${named[1]}__${named[2]}` : null;
 }
 
 // The closest folder above a path that is there now.
@@ -1415,7 +1459,8 @@ function openCodeReader(repoRoot, stdio) {
   const git = (args, own = {}) => {
     // A split index would put its shared part into the repository and delete the part the repository's own index uses.
     const command = ["-C", repoRoot, "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", ...args];
-    const r = spawnSync("git", command, { env: { ...env, ...own }, encoding: "utf8", stdio });
+    const options = { env: { ...env, ...own }, encoding: "utf8", stdio, maxBuffer: Number.POSITIVE_INFINITY };
+    const r = spawnSync("git", command, options);
     return r.status === 0 ? r.stdout.trim() : null;
   };
   const top = git(["rev-parse", "--show-toplevel"]);
@@ -1442,8 +1487,38 @@ function openCodeReader(repoRoot, stdio) {
     tree: () => (git(["add", "-A"], own) === null ? null : git(["write-tree"], own)),
     // New and deleted files that the repository's own index does not have yet.
     notAdded: () => git(["ls-files", "--others", "--deleted", "--exclude-standard"]),
+    list: (tree) => git(["ls-tree", "-r", "-t", "-z", "--full-tree", tree], own),
+    // Where Git keeps this checkout's data. In a worktree, a part of it is in a folder that all worktrees share.
+    places() {
+      const [own, shared] = ["--absolute-git-dir", "--git-common-dir"].map((flag) => git(["rev-parse", flag]));
+      if (own === null || shared === null) return null;
+      const linked = !lstatSync(join(repoRoot, ".git")).isDirectory();
+      return { own, shared: canonicalPath(resolve(repoRoot, shared)), objects, linked };
+    },
+    origin: () => git(["config", "remote.origin.url"]) ?? "",
+    // The commit of the checkout that tracks a file, here or elsewhere, or null.
+    commitOf(path) {
+      const at = ["-C", dirname(path)];
+      return git([...at, "ls-files", "--", basename(path)]) ? git([...at, "rev-parse", "HEAD"]) : null;
+    },
     close: () => removeLinkSafe(dir),
   };
+}
+
+function digest(value) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function writeJson(path, value) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (error) {
+    removeLinkSafe(tmp);
+    throw error;
+  }
 }
 
 function readJson(path) {
@@ -1556,6 +1631,21 @@ function readInputs(inputs, stdio) {
   return { programs, env };
 }
 
+// The path of the program that a start by name finds, or null. A folder, or a file that cannot be executed, is passed
+// over.
+function programPath(name) {
+  const runs = (path) => {
+    try {
+      accessSync(path, constants.X_OK);
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const folder = (process.env.PATH ?? "").split(":").find((entry) => runs(join(entry, name)));
+  return folder === undefined ? null : join(folder, name);
+}
+
 // The version of the python3 on PATH, or "none". On a Mac, /usr/bin/python3 stands in for the one in Apple's developer
 // tools, and starting it without them opens a dialog that asks to install them. It then counts as missing.
 function pythonVersion(stdio) {
@@ -1563,14 +1653,14 @@ function pythonVersion(stdio) {
     const r = spawnSync(command, args, { encoding: "utf8", stdio });
     return r.status === 0 ? r.stdout.trim() : null;
   };
-  const found = (process.env.PATH ?? "").split(":").find((folder) => existsSync(join(folder, "python3")));
-  const standIn = found !== undefined && canonicalPath(join(found, "python3")) === "/usr/bin/python3";
+  const found = programPath("python3");
+  const standIn = found !== null && canonicalPath(found) === "/usr/bin/python3";
   if (process.platform === "darwin" && standIn && read("xcode-select", ["-p"]) === null) return "none";
   return read("python3", ["--version"])?.replace(/^Python /, "") ?? "none";
 }
 
 // The saved passes for this checkout, or null when it is not a Git checkout or saving is off.
-function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
+function openRecords(repoRoot, stdio, { inputs: planInputs, reuseUnaffected }, ownedPaths) {
   const folder = recordsFolder();
   const holdsFolder = (path) => folder !== null && isInsideDir(canonicalPath(path), canonicalPath(folder));
   const doomed = ownedPaths.find(holdsFolder);
@@ -1588,12 +1678,13 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
   const host = hostname().split(".")[0];
   const requireAll = process.env.CHECK_REQUIRE_ALL ?? "";
   const dir = join(folder, tree);
-  const pathFor = (name) => {
+  const keyFor = (name) => {
     // A job that asks Git for its files does not see one that is not added, so its pass counts only in that state.
     const state = [...(inputs === null ? [] : [inputs]), ...(notAdded === "" ? [] : [notAdded])];
-    const key = JSON.stringify([name, platform, runtimes.node, runtimes.python, ...state]);
-    return join(dir, `${createHash("sha256").update(key).digest("hex")}.json`);
+    return digest([name, platform, runtimes.node, runtimes.python, ...state]);
   };
+  const pathFor = (name) => join(dir, `${keyFor(name)}.json`);
+  const footprints = reuseUnaffected ? openFootprints(folder, code, tree, keyFor, planInputs?.programs ?? []) : null;
   // A job may install node_modules, so a checkout without it is judged when a pass is saved. A stale .venv never waits.
   const hadPackages = existsSync(join(repoRoot, "node_modules"));
   const stale = hadPackages ? packagesProblem(repoRoot) : venvProblem(repoRoot);
@@ -1605,7 +1696,8 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
   let pruned = false;
 
   const forget = (name) => {
-    waiting = waiting.filter((r) => r.name !== name);
+    waiting = waiting.filter(({ record }) => record.name !== name);
+    footprints?.forget(name);
     try {
       unlinkSync(pathFor(name));
     } catch {
@@ -1627,13 +1719,15 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
         // Another run removed it.
       }
     }
+    footprints?.prune(Date.now() - days * DAY_MS);
   };
+
+  const unchanged = () => code.tree() === tree && code.notAdded() === notAdded;
 
   const save = (last = false) => {
     lastSave = Date.now();
     if (waiting.length === 0) return;
-    const same = () => code.tree() === tree && code.notAdded() === notAdded;
-    if (problem === null && !same()) problem = "files changed during the run";
+    if (problem === null && !unchanged()) problem = "files changed during the run";
     if (problem === null) {
       const mismatch = packagesProblem(repoRoot);
       // A later job may still install the packages, so these passes wait.
@@ -1642,17 +1736,9 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
     }
     if (problem === null) {
       try {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        for (const record of waiting) {
-          const path = pathFor(record.name);
-          const tmp = `${path}.${process.pid}.tmp`;
-          try {
-            writeFileSync(tmp, `${JSON.stringify(record)}\n`, { mode: 0o600 });
-            renameSync(tmp, path);
-          } catch (error) {
-            removeLinkSafe(tmp);
-            throw error;
-          }
+        for (const { record, footprint } of waiting) {
+          writeJson(pathFor(record.name), record);
+          if (footprint !== null) footprints.save(record, footprint);
         }
       } catch {
         problem = `cannot write to ${folder}`;
@@ -1663,24 +1749,50 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
     waiting = [];
   };
 
+  // A pass that skipped tests counts only where the same tests would be skipped. A strict run fails where a loose one
+  // skips for a missing tool, so its pass covers both.
+  const countsHere = (r) =>
+    r.counts.skipped === 0 || (r.host === host && (r.require_all === requireAll || r.require_all === "1"));
+  // What a job must count can rise under the same plan, as when its group falls to one file.
+  const answers = (job) => (r) =>
+    countsHere(r) && (job.expect === null || countedTests(countersFromWire(r.counts)).count >= job.expect);
+
   return {
     notAdded: notAdded !== "",
+    footprints,
+    // Whether this run may save passes, as far as the start of it shows.
+    saves: problem === null,
     // Why the installed packages rule out every saved pass, or null.
     stale,
-    // The saved pass for a job, or null. A pass that skipped tests counts only where the same tests would be skipped.
+    // The saved pass for a job, or null.
     find(job) {
       if (job.installed) return null;
       const r = readJson(pathFor(job.name));
       if (r?.schema !== RECORD_SCHEMA || r.tree !== tree || r.name !== job.name || !isPlainObject(r.counts))
         return null;
-      // A strict run fails where a loose one skips for a missing tool, so its pass covers both.
-      const sameSkips = r.host === host && (r.require_all === requireAll || r.require_all === "1");
-      if (r.counts.skipped > 0 && !sameSkips) return null;
-      return r;
+      // This pass came from a footprint that turned out to be wrong.
+      if (r.unaffected_since && footprints?.marked(job)) return null;
+      return countsHere(r) ? r : null;
+    },
+    // The pass of a job that read nothing that differs here, saved for this code too, or null.
+    findUnaffected(job) {
+      const pass = footprints.find(job, answers(job));
+      if (pass === null) return null;
+      const record = { ...pass, tree, unaffected_since: pass.tree };
+      try {
+        writeJson(pathFor(job.name), record);
+      } catch {
+        // The next run finds the footprint again.
+      }
+      return record;
+    },
+    // Whether a job failed although its footprint says that nothing it read has changed.
+    disproves(job) {
+      return stale === null && Boolean(footprints?.find(job, answers(job))) && unchanged();
     },
     add(rec) {
       if (rec.job.installed) return;
-      waiting.push({
+      const record = {
         schema: RECORD_SCHEMA,
         tree,
         name: rec.job.name,
@@ -1694,7 +1806,8 @@ function openRecords(repoRoot, stdio, planInputs, ownedPaths) {
         duration_ms: rec.elapsedMs,
         ended_at: new Date().toISOString(),
         host,
-      });
+      };
+      waiting.push({ record, footprint: rec.seen ? footprints.of(rec.job, rec.seen) : null });
       if (Date.now() - lastSave >= SAVE_INTERVAL_MS) save();
     },
     forget,
@@ -1717,6 +1830,363 @@ function fmtAge(ms) {
           ? [Math.round(seconds / 3600), "hour"]
           : [Math.round(seconds / 86_400), "day"];
   return `${value} ${unit}${value === 1 ? "" : "s"}`;
+}
+
+// ---------------------------------------------------------------------------
+// Footprints: a change that touches nothing a test read does not run that test again (reuse_unaffected)
+//
+// Such a test runs in a copy of the checkout whose access times were set back. What has another one after it was read.
+// ---------------------------------------------------------------------------
+
+const FOOTPRINT_SCHEMA = "test-footprint.v1";
+const LONG_AGO = 1_000_000_000; // seconds: September 2001
+
+// These decide how every test runs, so each footprint holds them, whether they exist or not.
+const RUNNER_FILES = [
+  "script/test",
+  "script/test-pool.mjs",
+  "script/test-workers",
+  "script/test-plan.json",
+  "package.json",
+  "package-lock.json",
+];
+
+// What Git reads in its folder whenever it starts. Anything else there, such as a ref or a log, is the history.
+const GIT_START = /^\.git\/(?:HEAD|config|config\.worktree|info\/.+)$/;
+const GIT_INDEX = /^\.git\/(?:index|sharedindex\.[^/]+)$/;
+
+// The parts of Git's folder that all worktrees of a repository share, without the objects.
+const GIT_SHARED = /^(?:config|description|hooks|info|lfs|logs|modules|packed-refs|refs|shallow)$/;
+// Left out of a copy: the objects, what only a worktree has, and what a running Git keeps there.
+const GIT_LEFT_OUT = /^(?:objects|worktrees|commondir|gitdir|locked|.*\.lock|fsmonitor--daemon.*)$/;
+
+// Copies names from one folder into another as copy-on-write copies with their times. Links stay links.
+function cloneInto(from, names, to) {
+  if (names.length === 0) return;
+  // On a Mac, another cp found on PATH may not know -c.
+  const [cp, flags] = process.platform === "darwin" ? ["/bin/cp", ["-cpR"]] : ["cp", ["--reflink=always", "-pR"]];
+  const r = spawnSync(cp, [...flags, ...names.map((name) => `./${name}`), `${to}/`], { cwd: from, encoding: "utf8" });
+  if (r.status === 0) return;
+  throw new Error(r.stderr?.trim().split("\n")[0] || `cp: ${r.error?.code ?? r.signal ?? r.status}`);
+}
+
+// Copies a repository's objects, and those it borrows from others, once for all copies of the checkout. Returns the
+// folders. Git renews the date of an object it is asked to add again, so no test gets the repository's own.
+function copyObjects(objects, to) {
+  const stores = [objects];
+  for (const store of stores) {
+    const list = join(store, "info", "alternates");
+    const lines = existsSync(list) ? readFileSync(list, "utf8").split("\n") : [];
+    for (const line of lines) {
+      const other = resolve(store, line);
+      if (line !== "" && !line.startsWith("#") && !stores.includes(other)) stores.push(other);
+    }
+  }
+  return stores.map((store, i) => {
+    const copy = join(to, `${i}`);
+    mkdirSync(copy);
+    // Without info/alternates, which names the stores that are copied here too.
+    const names = readdirSync(store).filter((name) => name !== "info");
+    cloneInto(store, names, copy);
+    const info = listNames(join(store, "info")).filter((name) => name !== "alternates");
+    mkdirSync(join(copy, "info"));
+    cloneInto(join(store, "info"), info, join(copy, "info"));
+    return copy;
+  });
+}
+
+// Gives a copy Git data of its own, so nothing a test does there changes the repository's. The copy borrows its objects
+// through objects/info/alternates. Git reads that file before any object, so its access time shows that a test read the
+// history.
+function copyGitData({ own, shared, objects, linked }, to) {
+  mkdirSync(join(to, "objects", "info"), { recursive: true });
+  if (own !== shared) {
+    // Here each worktree has refs of its own in another format, which cannot be put together by copying.
+    if (existsSync(join(shared, "reftable"))) throw new Error("reftable");
+    cloneInto(
+      shared,
+      readdirSync(shared).filter((name) => GIT_SHARED.test(name)),
+      to,
+    );
+  }
+  cloneInto(
+    own,
+    readdirSync(own).filter((name) => !GIT_LEFT_OUT.test(name)),
+    to,
+  );
+  writeFileSync(join(to, "objects", "info", "alternates"), objects.map((store) => `${store}\n`).join(""));
+  // A process that watches the files would outlive the test. In a worktree or a submodule, the settings name another
+  // folder as the checkout, or none.
+  const place = linked ? "\tbare = false\n\tworktree = ..\n" : "";
+  // The settings may be a link to a file elsewhere, which stays as it is.
+  const config = join(to, "config");
+  removeLinkSafe(config);
+  writeFileSync(config, `${readFileSync(join(shared, "config"), "utf8")}\n[core]\n\tfsmonitor = false\n${place}`);
+}
+
+// Copies a checkout and sets the access times back. Returns what each file and folder of the copy looked like then.
+function takeCopy({ root, git, to, skip }) {
+  cloneInto(
+    root,
+    readdirSync(root).filter((name) => name !== ".git"),
+    to,
+  );
+  copyGitData(git, join(to, ".git"));
+  const untouched = new Map();
+  const visit = (path) => {
+    const full = join(to, path);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) {
+      // Reads through a link that leaves the copy would not show, and one that leaves the checkout may not be there.
+      const target = readlinkSync(full);
+      const inside = isInsideDir(root, canonicalPath(resolve(root, dirname(path), target)));
+      if (isAbsolute(target) === inside) throw new Error(fmt("test_pool_no_link_copy", { path }));
+      return;
+    }
+    if (st.isDirectory()) {
+      const names = path === "" ? readdirSync(full).filter((name) => name !== skip) : readdirSync(full);
+      for (const name of names) visit(path === "" ? name : `${path}/${name}`);
+    }
+    // Reading leaves the access time of a file alone unless it is older than the time of the last change.
+    const changed = st.mtimeMs / 1000;
+    if (changed >= 2) utimesSync(full, Math.min(LONG_AGO, changed - 1), changed);
+    const { ino, atimeNs, mtimeNs, ctimeNs } = lstatSync(full, { bigint: true });
+    untouched.set(path, { folder: st.isDirectory(), ino, atimeNs, mtimeNs, ctimeNs });
+  };
+  visit("");
+  return untouched;
+}
+
+// What was read in a copy since takeCopy. This only looks at what was there before, and lists no folder.
+function readSince(to, untouched) {
+  const seen = { files: [], folders: [], index: false, history: false, changed: false };
+  for (const [path, was] of untouched) {
+    const now = lstatSync(join(to, path), { bigint: true, throwIfNoEntry: false });
+    const same = now?.ino === was.ino && (was.folder || now.ctimeNs === was.ctimeNs);
+    // A file from before 1970 always counts as read, because its access time cannot be older.
+    if (same && now.atimeNs === was.atimeNs && was.atimeNs < was.mtimeNs) continue;
+    if (GIT_INDEX.test(path)) seen.index = true;
+    else if (path === ".git" || path.startsWith(".git/")) seen.history ||= !same || !GIT_START.test(path);
+    else if (!same) seen.changed = true;
+    else seen[was.folder ? "folders" : "files"].push(path);
+  }
+  return seen;
+}
+
+// Empties a copy at the end of its job. The run removes the folder itself with the job's other folders.
+function emptyCopy(to, untouched) {
+  const now = lstatSync(to, { bigint: true, throwIfNoEntry: false });
+  if (now?.ino === untouched.get("").ino) for (const name of listNames(to)) removeLinkSafe(join(to, name));
+}
+
+// Settings that name the checkout name the copy instead, also where they reach it through a symbolic link.
+function movedEnv(env, root, to) {
+  const moved = (part) => {
+    // /work/tool is not a part of /work/tool-2.
+    const pieces = part.split(root);
+    if (pieces.length > 1) return pieces.reduce((done, piece) => done + (/^[\w.-]/.test(piece) ? root : to) + piece);
+    const real = isAbsolute(part) ? canonicalPath(part) : "";
+    return real !== "" && isInsideDir(root, real) ? join(to, relative(root, real)) : part;
+  };
+  return Object.fromEntries(Object.entries(env).map(([key, value]) => [key, value.split(":").map(moved).join(":")]));
+}
+
+// Why access times cannot show here what a test reads, or null when they can. It reads files in known ways and compares
+// what readSince makes of that.
+function footprintProblem(root, place) {
+  const dir = mkdtempSync(join(canonicalPath(place), "self-test-"));
+  try {
+    const noClones = fmt("test_pool_no_clones", { root, path: place });
+    // A folder inside the checkout would be copied into itself.
+    if (statSync(root).dev !== statSync(dir).dev || isInsideDir(root, dir)) return noClones;
+    const [base, to] = [join(dir, "base"), join(dir, "copy")];
+    for (const folder of [to, join(base, "listed"), join(base, "tree", "in")]) mkdirSync(folder, { recursive: true });
+    for (const file of ["read", "stat", "copied", "listed/x", "tree/in/x"]) writeFileSync(join(base, file), file);
+    const env = { ...process.env };
+    for (const k of FORBIDDEN_GIT_ENV) delete env[k];
+    const run = (cwd, command, ...args) => {
+      const r = spawnSync(command, args, { cwd, env, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`${command} ${args[0]}: ${r.error?.code ?? r.status}`);
+      return r.stdout.trim();
+    };
+    run(base, "git", "init", "-q");
+    run(base, "git", "add", "-A");
+    const tree = run(base, "git", "write-tree");
+    const git = join(base, ".git");
+    const places = { own: git, shared: git, objects: [join(git, "objects")], linked: false };
+    // A Mac's cp copies a file whole when it cannot clone it. That reads the file, and a clone does not.
+    utimesSync(join(base, "read"), LONG_AGO, statSync(join(base, "read")).mtimeMs / 1000);
+    const untouched = takeCopy({ root: base, git: places, to });
+    if (statSync(join(base, "read")).atimeMs !== LONG_AGO * 1000) return noClones;
+    /** @type {[string, () => unknown, object][]} */
+    const steps = [
+      ["a file that is read", () => run(to, "cat", "read"), { files: ["read"] }],
+      ["a file that is only looked at", () => run(to, "test", "-f", "stat"), {}],
+      ["a file that is copied", () => run(to, "cp", "copied", join(dir, "out")), { files: ["copied", "read"] }],
+      ["a folder that is listed", () => readdirSync(join(to, "listed")), { folders: ["listed"] }],
+      [
+        "a folder that is copied",
+        () => cpSync(join(to, "tree"), join(dir, "tree"), { recursive: true }),
+        { files: ["copied", "read", "tree/in/x"], folders: ["listed", "tree", "tree/in"] },
+      ],
+      ["git ls-files", () => run(to, "git", "ls-files"), { index: true }],
+      ["git show", () => run(to, "git", "show", `${tree}:read`), { history: true }],
+    ];
+    // Each step adds to what the ones before it have read.
+    let expected = { files: [], folders: [], index: false, history: false, changed: false };
+    for (const [step, act, added] of steps) {
+      act();
+      expected = { ...expected, ...added };
+      const seen = readSince(to, untouched);
+      const sorted = { ...seen, files: seen.files.sort(), folders: seen.folders.sort() };
+      if (JSON.stringify(sorted) !== JSON.stringify(expected)) return fmt("test_pool_no_trace", { step });
+    }
+    return null;
+  } catch (error) {
+    return fmt("test_pool_no_copy", { detail: error.message });
+  } finally {
+    removeLinkSafe(dir);
+  }
+}
+
+// What a footprint is compared with, from Git's own list of a tree.
+function treeFacts(listing) {
+  const files = new Map(); // path -> mode and blob
+  const names = new Map([["", []]]); // folder -> the kinds and names in it
+  for (const row of listing.split("\0")) {
+    if (row === "") continue;
+    const [, mode, id, path] = /^(\d+) \w+ (\w+)\t(.*)$/s.exec(row);
+    names.get(dirname(path) === "." ? "" : dirname(path)).push([mode.slice(0, 3), basename(path)]);
+    if (mode === "040000") names.set(path, []);
+    else files.set(path, `${mode} ${id}`);
+  }
+  const all = [...files];
+  return {
+    files,
+    folders: new Map([...names].map(([folder, rows]) => [folder, digest(rows)])),
+    // Reading a link leaves no trace, so every footprint holds where all of them lead.
+    links: digest(all.filter(([, fact]) => fact.startsWith("120"))),
+    // Git's index names the modes too.
+    index: digest(all.map(([path, fact]) => [path, fact.slice(0, 6)])),
+  };
+}
+
+// Which install of each program a run would start. A program can print the same version for many commits, and a footprint
+// outlives an install. So this holds where the program is, its file and, when Git tracks that file, the commit.
+function installedPrograms(names, code) {
+  const fileDigest = (path) => {
+    try {
+      return createHash("sha256").update(readFileSync(path)).digest("hex");
+    } catch {
+      return null; // a program can be one that may be started and not read
+    }
+  };
+  return digest(
+    names.map((name) => {
+      const found = programPath(name);
+      if (found === null) return [name, null];
+      const path = canonicalPath(found);
+      return [name, path, fileDigest(path), code.commitOf(path)];
+    }),
+  );
+}
+
+// The footprints of this repository and what they say about a tree, or null when Git does not answer.
+function openFootprints(folder, code, tree, keyFor, programNames) {
+  const [listing, git] = [code.list(tree), code.places()];
+  if (listing === null || git === null) return null;
+  const now = { ...treeFacts(listing), programs: installedPrograms(programNames, code) };
+  const fileFact = (path) => now.files.get(path) ?? null;
+  const ownFile = (job) => normalize(job.targetKey); // as Git names it
+  const dir = join(folder, "footprints", repositoryName(code.origin()) ?? digest(git.shared));
+  // A mark names the test's file as it is, so it ends when that file changes.
+  const markFor = (job) => join(dir, "marks", `${digest([job.name, fileFact(ownFile(job))])}.json`);
+  // The lockfile stands for the packages only when it names them, because only then are they compared with it.
+  const locked = Object.keys(readJson(join(REPO_ROOT, "package-lock.json"))?.packages ?? {}).some((key) => key !== "");
+  const skip = locked && !now.folders.has("node_modules") ? "node_modules" : null;
+
+  const matches = (print) =>
+    print?.schema === FOOTPRINT_SCHEMA &&
+    isPlainObject(print.pass?.counts) &&
+    print.links === now.links &&
+    print.programs === now.programs &&
+    (print.index === null || print.index === now.index) &&
+    print.files.every(([path, fact]) => fileFact(path) === fact) &&
+    print.folders.every(([path, names]) => now.folders.get(path) === names);
+  const matching = (name) => {
+    const own = join(dir, keyFor(name));
+    return listNames(own)
+      .map((file) => ({ path: join(own, file), print: readJson(join(own, file)) }))
+      .filter(({ print }) => matches(print));
+  };
+  const marked = (job) => existsSync(markFor(job));
+  // A mark as a file below the folder for saved passes, so that a caller can leave it on another computer too.
+  const markOf = (job) => ({
+    file: relative(folder, markFor(job)),
+    content: { schema: "test-footprint-mark.v1", name: job.name, target: job.targetKey, tree },
+  });
+
+  return {
+    copies: { git, skip },
+    marked,
+    markOf,
+    // The latest real pass of a job whose footprint is the same here, or null.
+    find(job, counts) {
+      if (marked(job)) return null;
+      const passes = matching(job.name).map(({ print }) => print.pass);
+      return passes.filter(counts).sort((a, b) => Date.parse(b.ended_at) - Date.parse(a.ended_at))[0] ?? null;
+    },
+    // The footprint of a job that passed, or null when what it read cannot be compared in another tree.
+    of(job, seen) {
+      if (seen.history || seen.changed) return null;
+      const files = new Map([ownFile(job), ...RUNNER_FILES].map((path) => [path, fileFact(path)]));
+      for (const path of seen.files) files.set(path, fileFact(path));
+      const folders = seen.folders.map((path) => [path, now.folders.get(path) ?? null]);
+      // Git does not know what the job read, so a change to it would not show.
+      if (seen.files.some((path) => !now.files.has(path)) || folders.some(([, names]) => names === null)) return null;
+      return {
+        schema: FOOTPRINT_SCHEMA,
+        links: now.links,
+        programs: now.programs,
+        index: seen.index ? now.index : null,
+        files: [...files].sort(),
+        folders: folders.sort(),
+      };
+    },
+    save(pass, print) {
+      writeJson(join(dir, keyFor(pass.name), `${digest(print)}.json`), { ...print, pass });
+    },
+    // Saves the mark of a job. Returns why it could not, or null. The footprint that was wrong goes in any case.
+    mark(job) {
+      try {
+        writeJson(markFor(job), markOf(job).content);
+        return null;
+      } catch (error) {
+        return error.message;
+      }
+    },
+    // A job that failed here takes along each footprint that would answer for it.
+    forget(name) {
+      for (const { path } of matching(name)) removeLinkSafe(path);
+    },
+    prune(before) {
+      const sweep = (path) => {
+        for (const name of listNames(path)) {
+          const full = join(path, name);
+          const st = lstatSync(full, { throwIfNoEntry: false });
+          if (st?.isDirectory()) sweep(full);
+          if (!st || st.mtimeMs >= before) continue;
+          try {
+            if (st.isDirectory()) rmdirSync(full);
+            else unlinkSync(full);
+          } catch {
+            // It holds something newer, or another run removed it.
+          }
+        }
+      };
+      sweep(join(folder, "footprints"));
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1834,8 +2304,13 @@ async function main(stopState) {
 
   const selectedRegular = eligible.filter((j) => !j.finally && selectedSet.has(j.name));
   const selectedFinally = eligible.filter((j) => j.finally && selectedSet.has(j.name));
-  const records = openRecords(REPO_ROOT, stdio, plan.inputs, [...ownedSet]);
+  const records = openRecords(REPO_ROOT, stdio, plan, [...ownedSet]);
   const saved = new Map(); // jobName -> saved pass
+  // A job that another one waits for may make something in the checkout, so it runs there.
+  const awaited = new Set(plan.jobs.flatMap((j) => j.deps));
+  const mayHaveFootprint = (j) =>
+    Boolean(records?.footprints) && j.kind === "node-test" && !j.installed && !j.finally && !awaited.has(j.name);
+  const hasFootprint = (j) => mayHaveFootprint(j) && !records.footprints.marked(j);
   if (records !== null && !opts.fresh) {
     for (const j of [...selectedRegular, ...selectedFinally]) {
       const found = records.find(j);
@@ -1844,6 +2319,11 @@ async function main(stopState) {
     if (records.stale !== null && saved.size > 0) {
       saved.clear();
       process.stdout.write(`${fmt("test_pool_not_reused", { reason: records.stale })}\n`);
+    }
+    for (const j of selectedRegular) {
+      if (records.stale !== null || saved.has(j.name) || !hasFootprint(j)) continue;
+      const found = records.findUnaffected(j);
+      if (found) saved.set(j.name, found);
     }
     // A job another one waits for may make something that job needs, so it runs beside it.
     const needed = selectedRegular.filter((j) => !saved.has(j.name));
@@ -1856,6 +2336,7 @@ async function main(stopState) {
   // Final jobs check what the other jobs did, so they run whenever one of those does.
   const finallyJobs = selectedFinally.filter((j) => regularJobs.length > 0 || !saved.has(j.name));
   const savedJobs = [...savedRegular, ...selectedFinally.filter((j) => !finallyJobs.includes(j))];
+  const unaffected = savedJobs.filter((j) => saved.get(j.name).unaffected_since).length;
   const nothingToRun = savedJobs.length > 0 && regularJobs.length === 0 && finallyJobs.length === 0;
   const { leased, leasedCores, workerLimit } = resolveWorkerBudget(REPO_ROOT, stdio);
   const durations = durationFiles(REPO_ROOT, stdio);
@@ -1868,6 +2349,7 @@ async function main(stopState) {
   const jobsDir = join(runRoot, "jobs");
   const logsBefore = listNames(logsDir);
   const jobsBefore = listNames(jobsDir);
+  const objectsDir = join(jobsDir, "objects"); // the copy of Git's objects that all copies of the checkout share
   mkdirSync(logsDir, { recursive: true, mode: 0o700 });
   mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
   chmodSync(logsDir, 0o700);
@@ -1882,7 +2364,16 @@ async function main(stopState) {
   stopState.onStartFault = null;
   const runStart = Date.now();
   const totalRegular = regularJobs.length;
-  if (nothingToRun) {
+  let copies = null; // what each job needs for a copy of the checkout, or null when jobs run in the checkout
+  const stopCopies = (reason) => {
+    if (copies !== null) process.stdout.write(`${fmt("test_pool_no_footprints", { reason })}\n`);
+    copies = null;
+  };
+  const rest = regularJobs.length + finallyJobs.length;
+  const covered = { covered: savedJobs.length - unaffected, unaffected, jobs: savedJobs.length + rest, rest };
+  if (nothingToRun && unaffected > 0) {
+    process.stdout.write(`${fmt("test_pool_unaffected_all", covered)}\n`);
+  } else if (nothingToRun) {
     const passes = savedJobs.map((j) => saved.get(j.name));
     const last = passes.reduce((a, b) => (Date.parse(b.ended_at) > Date.parse(a.ended_at) ? b : a));
     const vars = {
@@ -1893,11 +2384,25 @@ async function main(stopState) {
     process.stdout.write(`${fmt("test_pool_recorded_all", vars)}\n`);
   } else {
     if (savedJobs.length > 0) {
-      const rest = regularJobs.length + finallyJobs.length;
-      const vars = { covered: savedJobs.length, jobs: savedJobs.length + rest, rest };
-      process.stdout.write(`${fmt("test_pool_recorded_some", vars)}\n`);
+      const key = unaffected > 0 ? "test_pool_unaffected_some" : "test_pool_recorded_some";
+      process.stdout.write(`${fmt(key, covered)}\n`);
     }
     if (records?.notAdded) process.stdout.write(`${fmt("test_pool_not_added")}\n`);
+    if (records?.saves && regularJobs.some(hasFootprint)) {
+      copies = records.footprints.copies;
+      const problem = footprintProblem(REPO_ROOT, jobsDir);
+      if (problem !== null) stopCopies(problem);
+      else {
+        const { git } = copies;
+        try {
+          mkdirSync(objectsDir);
+          recordFolder(recorded, objectsDir);
+          copies = { ...copies, git: { ...git, objects: copyObjects(git.objects, canonicalPath(objectsDir)) } };
+        } catch (error) {
+          stopCopies(fmt("test_pool_no_copy", { detail: error.message }));
+        }
+      }
+    }
     process.stdout.write(
       `${fmt("test_pool_start", { jobs: totalRegular, workers: workerLimit, cores: leasedCores })}\n`,
     );
@@ -1980,10 +2485,13 @@ async function main(stopState) {
       const tmpDir = join(jobDir, "tmp");
       const homeDir = join(jobDir, "home");
       const logPath = join(logsDir, `${idx}.log`);
+      const copyDir = copies !== null && hasFootprint(job) ? join(jobDir, "checkout") : null;
+      // The job sees the copy under its real name, as Node names the files it loads.
+      const copy = copyDir === null ? null : { ...copies, root: REPO_ROOT, to: canonicalPath(copyDir) };
+      const cwd = copy === null ? job.cwd : join(copy.to, relative(REPO_ROOT, job.cwd));
 
       const env = {
-        ...baseEnv,
-        ...job.env,
+        ...(copy === null ? { ...baseEnv, ...job.env } : movedEnv({ ...baseEnv, ...job.env }, REPO_ROOT, copy.to)),
         TMPDIR: tmpDir,
         HOME: homeDir,
       };
@@ -2010,7 +2518,8 @@ async function main(stopState) {
       try {
         mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
         mkdirSync(homeDir, { recursive: true, mode: 0o700 });
-        for (const created of [jobDir, tmpDir, homeDir]) recordFolder(recorded, created);
+        if (copyDir !== null) mkdirSync(copyDir);
+        for (const created of [jobDir, tmpDir, homeDir, copyDir]) if (created !== null) recordFolder(recorded, created);
         writeFileSync(envPath, JSON.stringify(env), { mode: 0o600 });
       } catch (error) {
         // Something else holds the name, so it is a leftover and not this job's folder.
@@ -2026,7 +2535,17 @@ async function main(stopState) {
       try {
         leader = spawn(
           process.execPath,
-          [SELF_PATH, "--internal-leader", logPath, job.cwd, envPath, `${quietSeconds}`, "--", ...job.argv],
+          [
+            SELF_PATH,
+            "--internal-leader",
+            logPath,
+            cwd,
+            envPath,
+            `${quietSeconds}`,
+            ...(copy === null ? [] : [JSON.stringify(copy)]),
+            "--",
+            ...job.argv,
+          ],
           {
             cwd: job.cwd,
             env: process.env,
@@ -2085,6 +2604,12 @@ async function main(stopState) {
           leader.stdin.end();
         } catch {
           // ignore
+        }
+        if (parsed?.copyFailed) {
+          // The job has not started, so it starts again in the checkout.
+          stopCopies(fmt("test_pool_no_copy", { detail: parsed.copyFailed }));
+          resolveJob(runOneJob(job, effectiveSlots));
+          return;
         }
         const elapsedMs = Date.now() - startMs;
         const reportMissing = parsed === null;
@@ -2176,9 +2701,13 @@ async function main(stopState) {
           counters,
           leftovers,
           leftoverPids,
+          seen: parsed?.seen ?? null,
+          disproved: false, // whether the job failed although its footprint matched
+          marked: false, // whether this run left a mark for the job
         };
         results.set(job.name, rec);
         ranList.push(rec);
+        rec.disproved = !passed && opts.fresh && hasFootprint(job) && records.disproves(job);
         // A pass that skipped a checker is not a full one.
         if (passed && skippedChecks.length === 0) records?.add(rec);
         else records?.forget(job.name);
@@ -2330,16 +2859,18 @@ async function main(stopState) {
   };
   let runFolderLeftoversFound = false;
   for (const [idx, name] of jobFolderNames) {
-    const found = strays(join(jobsDir, idx), `jobs/${idx}/`, new Set(["tmp", "home", "env.json"]));
+    const own = ["tmp", "home", "env.json", ...(recorded.has(join(jobsDir, idx, "checkout")) ? ["checkout"] : [])];
+    const found = strays(join(jobsDir, idx), `jobs/${idx}/`, new Set(own));
     if (found.length > 0) {
       runFolderLeftoversFound = true;
       process.stdout.write(`${fmt("test_pool_leftovers_job_folder", { name, files: found.join(", ") })}\n`);
     }
   }
+  const ownObjects = recorded.has(objectsDir) ? ["objects"] : [];
   // The run root's own top level is checked only when the pool owns it, so a shared folder's other files never count.
   const runStrays = [
     ...(runRootOwned ? strays(runRoot, "", new Set([...runRootBefore, "logs", "jobs"])) : []),
-    ...strays(jobsDir, "jobs/", new Set([...jobsBefore, ...jobFolderNames.keys()])),
+    ...strays(jobsDir, "jobs/", new Set([...jobsBefore, ...jobFolderNames.keys(), ...ownObjects])),
     ...strays(logsDir, "logs/", new Set([...logsBefore, ...[...jobFolderNames.keys()].map((idx) => `${idx}.log`)])),
   ];
   if (runStrays.length > 0) {
@@ -2366,6 +2897,14 @@ async function main(stopState) {
     for (const name of results.keys()) records?.forget(name);
   }
   const notSaved = records?.finish() ?? null;
+
+  // A stop can be why a test failed, so only a run that ends by itself leaves marks.
+  for (const rec of stopState.signal ? [] : ranList.filter((r) => r.disproved)) {
+    const detail = records.footprints.mark(rec.job);
+    rec.marked = detail === null;
+    const key = rec.marked ? "test_pool_wrong_footprint" : "test_pool_mark_not_saved";
+    process.stdout.write(`${fmt(key, { name: rec.job.name, detail })}\n`);
+  }
 
   // Save durations for passing jobs only.
   if (!stopState.signal) {
@@ -2432,7 +2971,7 @@ async function main(stopState) {
 
   if (opts.resultsFd !== null) {
     closeSync(stdio[opts.resultsFd]);
-    const jobs = ranList.map(({ job, passed, outcome, elapsedMs, counters }) => ({
+    const jobRow = ({ job, passed, outcome, elapsedMs, counters }) => ({
       entry: job.entryName,
       name: job.name,
       target: job.targetKey,
@@ -2440,11 +2979,17 @@ async function main(stopState) {
       outcome,
       duration_ms: elapsedMs,
       counts: countersToWire(counters),
-    }));
+    });
+    // A stopped test proves nothing, so it has no mark.
+    const markOf = ({ job, passed, marked }) =>
+      passed || stopState.signal || !mayHaveFootprint(job)
+        ? {}
+        : { mark: { ...records.footprints.markOf(job), saved: marked } };
+    const jobs = ranList.map((rec) => ({ ...jobRow(rec), ...markOf(rec) }));
     const report = { schema: "test-results.v1", jobs, groups, not_started: notStarted };
     if (savedJobs.length > 0) {
       report.recorded = savedJobs.map((job) => {
-        const { counts, duration_ms, ended_at, host } = saved.get(job.name);
+        const { counts, duration_ms, ended_at, host, unaffected_since } = saved.get(job.name);
         const row = {
           entry: job.entryName,
           name: job.name,
@@ -2452,9 +2997,10 @@ async function main(stopState) {
           passed: true,
           outcome: "saved pass",
         };
-        return { ...row, duration_ms, counts, ended_at, host };
+        return { ...row, duration_ms, counts, ended_at, host, ...(unaffected_since ? { unaffected_since } : {}) };
       });
     }
+    if (unaffected > 0) report.unaffected = unaffected;
     writeFileSync(opts.resultsFd, `${JSON.stringify(report)}\n`);
     closeSync(opts.resultsFd);
   }
@@ -2517,7 +3063,9 @@ if (process.argv[2] === "--internal-leader") {
   function handleOutputError(err) {
     if (err.code !== "EPIPE") throw err;
     for (const stream of [process.stdout, process.stderr]) {
-      stream.write = (_text, written) => {
+      // Node's own write takes an encoding before the callback, or leaves it out.
+      stream.write = (_text, encoding, callback) => {
+        const written = typeof encoding === "function" ? encoding : callback;
         if (written) setImmediate(written);
         return true;
       };
