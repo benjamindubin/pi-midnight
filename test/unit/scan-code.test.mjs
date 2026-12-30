@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ const repo = fileURLToPath(new URL("../..", import.meta.url));
 
 // A stand-in curl: a HEAD probe (-I) always succeeds; a pack download succeeds unless failPacks names it.
 function standIns(failPacks) {
-  const bin = tempDir("check-semgrep-");
+  const bin = tempDir("scan-code-");
   const log = join(bin, "semgrep.log");
   writeFileSync(
     join(bin, "curl"),
@@ -30,9 +31,9 @@ exit 0
   return { bin, log, done: () => rmSync(bin, { recursive: true, force: true }) };
 }
 const run = (bin, extra = {}) =>
-  spawnSync("sh", [join(repo, "script/check-semgrep")], {
+  spawnSync("sh", [join(repo, "script/scan-code")], {
     cwd: repo,
-    env: { PATH: `${bin}:/usr/bin:/bin`, ...extra },
+    env: { PATH: `${bin}:/usr/bin:/bin`, TMPDIR: tmpdir(), ...extra },
     encoding: "utf8",
   });
 
@@ -54,7 +55,7 @@ test("a rule pack that cannot be downloaded, while the others can, skips Semgrep
   try {
     const r = run(s.bin);
     assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.match(r.stdout, /skipped: semgrep, because its rule packs could not be downloaded/);
+    assert.match(r.stdout, /skipped: Semgrep, its rule packs did not download/);
     assert.equal(existsSync(s.log), false, "Semgrep did not run");
     const strict = run(s.bin, { CHECK_REQUIRE_ALL: "1" });
     assert.equal(strict.status, 1);
