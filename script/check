@@ -28,7 +28,7 @@ finish() {
   rm -rf "$tmp"
 }
 trap finish EXIT
-script/check-semgrep >"$tmp/semgrep.log" 2>&1 &
+script/scan-code >"$tmp/semgrep.log" 2>&1 &
 semgrep_job=$!
 
 # Succeeds when the checker is installed. Otherwise it reports the checker as skipped, or fails under
@@ -43,7 +43,7 @@ have() {
   return 1
 }
 
-shell_scripts="script/setup script/test script/test-workers script/check script/check-semgrep script/marks-digest script/temp-left"
+shell_scripts="script/setup script/test script/test-workers script/check script/scan-code script/marks-digest script/temp-left"
 # The only Python file is the real-terminal test helper.
 python_files="test/visual/pty-run.py"
 
