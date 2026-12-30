@@ -79,6 +79,10 @@ const MESSAGES = {
   test_pool_job_skipped_check: "     {name}: {line}",
   test_pool_skipped_test: "skipped test: {test} ({reason})",
   test_pool_skipped_no_reason: "no reason given",
+  test_pool_parts_slots: "     {name}: parts {slots} at a time",
+  test_pool_part: "     {name}: part {seconds}s {part}",
+  test_pool_parts_ignored:
+    "     {name}: ignored line {number} of TEST_PARTS_FILE, which is not a part, slots or skipped line: {line}",
   test_pool_job_fail: "FAIL {seconds}s {name} ({outcome})",
   test_pool_job_output_header: "=== {name} failed ({outcome}) in {seconds}s ===",
   test_pool_leftovers_files: "Temporary files left by {name} ({outcome}): {files}",
@@ -218,15 +222,10 @@ const POOL_SKIP_RE = /^ {5}(\S.*: skipped test: .+)$/;
  * @param {string} kind @param {string} output @returns {string[]}
  */
 function skippedTests(kind, output) {
-  /** @param {string} test @param {string} reason */
-  const named = (test, reason) => {
-    const said = reason.replace(/\s+/g, " ").trim();
-    return fmt("test_pool_skipped_test", { test, reason: said || fmt("test_pool_skipped_no_reason") });
-  };
   return output.split(/\r?\n/).flatMap((line) => {
     const node = kind === "node-test" && NODE_SKIP_RE.exec(line);
     // Node says SKIP in the reason's place when there is none.
-    if (node) return [named(node[1], node[2] === "SKIP" ? "" : node[2])];
+    if (node) return [skippedLine(node[1], node[2] === "SKIP" ? "" : node[2])];
     const py = kind === "unittest" && PY_SKIP_RE.exec(line);
     if (py) {
       let fields;
@@ -237,10 +236,92 @@ function skippedTests(kind, output) {
       }
       // A test can print such a line too.
       if (fields.length !== 2 || !fields.every((field) => typeof field === "string")) return [];
-      return [named(fields[0], fields[1])];
+      return [skippedLine(fields[0], fields[1])];
     }
     const inner = kind === "command" && POOL_SKIP_RE.exec(line);
     return inner ? [inner[1]] : [];
+  });
+}
+
+// The parts file of a command job, in a private folder outside everything the leftover checks read. A job whose file
+// cannot be made gets none.
+function makePartsFile() {
+  let folder = null;
+  try {
+    folder = mkdtempSync(join(resolve(tmpdir()), "test-parts-"));
+    const path = join(folder, "parts.jsonl");
+    writeFileSync(path, "", { mode: 0o600 });
+    return { path, folder, ident: folderIdentity(folder) };
+  } catch {
+    if (folder !== null) removeLinkSafe(folder);
+    return null;
+  }
+}
+
+/**
+ * Reads and removes the parts file of a job. `reported` holds what the job's row in the results gets.
+ * A folder that is not the one made for the job is kept and named.
+ * @param {{ path: string, folder: string, ident: string | null } | null} file
+ */
+function takeParts(file) {
+  let text = "";
+  if (file !== null) {
+    try {
+      // Only a plain file is read: reading a pipe left in its place would never end.
+      if (statSync(file.path).isFile()) text = readFileSync(file.path, "utf8");
+    } catch {
+      // The job removed it.
+    }
+    if (file.ident !== null && folderIdentity(file.folder) !== null) {
+      const report = quarantineRemove(file.folder, file.ident, false, file.folder);
+      if (report !== null) process.stderr.write(`${report}\n`);
+    }
+  }
+  const parts = [];
+  const skipped = [];
+  const ignored = [];
+  let slots = null;
+  for (const [index, raw] of text.split("\n").entries()) {
+    const line = raw.replace(/^[ \t\r]+|[ \t\r]+$/g, "");
+    if (line === "") continue;
+    let said = null;
+    try {
+      said = JSON.parse(line);
+    } catch {
+      // Named below.
+    }
+    if (typeof said?.part === "string" && Number.isFinite(said.seconds) && said.seconds >= 0) {
+      parts.push({ part: said.part, seconds: said.seconds });
+    } else if (Number.isSafeInteger(said?.slots) && said.slots > 0) {
+      slots = said.slots;
+    } else if (typeof said?.skipped === "string" && typeof said.reason === "string") {
+      skipped.push({ skipped: said.skipped, reason: said.reason });
+    } else {
+      ignored.push({ number: index + 1, line });
+    }
+  }
+  const reported = {
+    ...(parts.length > 0 ? { parts } : {}),
+    ...(slots === null ? {} : { slots }),
+    ...(skipped.length > 0 ? { skipped_tests: skipped } : {}),
+  };
+  return { reported, ignored };
+}
+
+// The keys of a job's row that come from its parts file, as a saved pass holds them.
+function reportedFields({ parts, slots, skipped_tests }) {
+  return JSON.parse(JSON.stringify({ parts, slots, skipped_tests }));
+}
+
+// Text from a parts file on one line of output.
+function oneLine(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function skippedLine(test, reason) {
+  return fmt("test_pool_skipped_test", {
+    test: oneLine(test),
+    reason: oneLine(reason) || fmt("test_pool_skipped_no_reason"),
   });
 }
 
@@ -1752,7 +1833,8 @@ function openRecords(repoRoot, stdio, { inputs: planInputs, reuseUnaffected }, o
   // A pass that skipped tests counts only where the same tests would be skipped. A strict run fails where a loose one
   // skips for a missing tool, so its pass covers both.
   const countsHere = (r) =>
-    r.counts.skipped === 0 || (r.host === host && (r.require_all === requireAll || r.require_all === "1"));
+    (r.counts.skipped === 0 && !r.skipped_tests) ||
+    (r.host === host && (r.require_all === requireAll || r.require_all === "1"));
   // What a job must count can rise under the same plan, as when its group falls to one file.
   const answers = (job) => (r) =>
     countsHere(r) && (job.expect === null || countedTests(countersFromWire(r.counts)).count >= job.expect);
@@ -1803,6 +1885,7 @@ function openRecords(repoRoot, stdio, { inputs: planInputs, reuseUnaffected }, o
         ...(inputs === null ? {} : { inputs }),
         require_all: requireAll,
         counts: countersToWire(rec.counters),
+        ...rec.reported,
         duration_ms: rec.elapsedMs,
         ended_at: new Date().toISOString(),
         host,
@@ -2434,6 +2517,8 @@ async function main(stopState) {
   for (const k of FORBIDDEN_GIT_ENV) delete baseEnv[k];
   for (const k of Object.keys(baseEnv)) if (k.startsWith("PI_DELEGATED_RUN")) delete baseEnv[k];
   delete baseEnv.NODE_TEST_CONTEXT;
+  // The file of a runner this run is a job of. Only this run's command jobs get one of their own.
+  delete baseEnv.TEST_PARTS_FILE;
   // A pool that a job starts saves its own passes only when that job asks it to.
   baseEnv.TEST_RECORDS_DIR = "";
 
@@ -2504,7 +2589,13 @@ async function main(stopState) {
         }
       }
 
+      // The plan can name the variable too, and a path that is not this job's own would mislead it.
+      delete env.TEST_PARTS_FILE;
+      const partsFile = job.kind === "command" ? makePartsFile() : null;
+      if (partsFile !== null) env.TEST_PARTS_FILE = partsFile.path;
+
       const failUnstarted = (outcome) => {
+        takeParts(partsFile);
         process.stdout.write(`${fmt("test_pool_job_fail", { seconds: fmtSeconds(0), name: job.name, outcome })}\n`);
         const counters = parseJobCounters("");
         const rec = { job, passed: false, outcome, elapsedMs: 0, counters, leftovers: [], leftoverPids: [] };
@@ -2630,6 +2721,16 @@ async function main(stopState) {
         const plain = stripVTControlCharacters(output);
         if (job.kind === "unittest") repeats.push(...repeatLines(plain));
         const counters = parseJobCounters(plain);
+        const { reported, ignored } = takeParts(partsFile);
+        const under = (line) => fmt("test_pool_job_skipped_check", { name: job.name, line });
+        const partLines = [...(reported.parts ?? [])]
+          .sort((a, b) => b.seconds - a.seconds)
+          .map((p) => fmt("test_pool_part", { name: job.name, part: oneLine(p.part), seconds: p.seconds.toFixed(1) }));
+        if (partLines.length > 0 && reported.slots !== undefined) {
+          partLines.unshift(fmt("test_pool_parts_slots", { name: job.name, slots: reported.slots }));
+        }
+        const fromFile = (reported.skipped_tests ?? []).map((s) => skippedLine(s.skipped, s.reason));
+        const badLines = ignored.map((bad) => fmt("test_pool_parts_ignored", { name: job.name, ...bad }));
         const leftovers = listRelativeEntries(tmpDir);
         const quiet = parsed?.quiet === true;
         const rawOutcome = reportMissing
@@ -2664,11 +2765,13 @@ async function main(stopState) {
           : [];
         if (passed) {
           process.stdout.write(`${fmt("test_pool_job_ok", { seconds: sec, name: job.name })}\n`);
-          for (const line of [...skippedChecks, ...skippedTests(job.kind, plain)]) {
-            process.stdout.write(`${fmt("test_pool_job_skipped_check", { name: job.name, line })}\n`);
+          const skips = [...skippedTests(job.kind, plain), ...fromFile];
+          for (const line of [...partLines, ...[...skips, ...skippedChecks].map(under), ...badLines]) {
+            process.stdout.write(`${line}\n`);
           }
         } else {
           process.stdout.write(`${fmt("test_pool_job_fail", { seconds: sec, name: job.name, outcome })}\n`);
+          for (const line of [...partLines, ...fromFile.map(under), ...badLines]) process.stdout.write(`${line}\n`);
           if (output.length > 0) {
             process.stdout.write(`${fmt("test_pool_job_output_header", { name: job.name, outcome, seconds: sec })}\n`);
             process.stdout.write(output.endsWith("\n") ? output : `${output}\n`);
@@ -2699,6 +2802,7 @@ async function main(stopState) {
           outcome,
           elapsedMs,
           counters,
+          reported,
           leftovers,
           leftoverPids,
           seen: parsed?.seen ?? null,
@@ -2971,7 +3075,7 @@ async function main(stopState) {
 
   if (opts.resultsFd !== null) {
     closeSync(stdio[opts.resultsFd]);
-    const jobRow = ({ job, passed, outcome, elapsedMs, counters }) => ({
+    const jobRow = ({ job, passed, outcome, elapsedMs, counters, reported }) => ({
       entry: job.entryName,
       name: job.name,
       target: job.targetKey,
@@ -2979,6 +3083,7 @@ async function main(stopState) {
       outcome,
       duration_ms: elapsedMs,
       counts: countersToWire(counters),
+      ...reported,
     });
     // A stopped test proves nothing, so it has no mark.
     const markOf = ({ job, passed, marked }) =>
@@ -2989,7 +3094,8 @@ async function main(stopState) {
     const report = { schema: "test-results.v1", jobs, groups, not_started: notStarted };
     if (savedJobs.length > 0) {
       report.recorded = savedJobs.map((job) => {
-        const { counts, duration_ms, ended_at, host, unaffected_since } = saved.get(job.name);
+        const pass = saved.get(job.name);
+        const { counts, duration_ms, ended_at, host, unaffected_since } = pass;
         const row = {
           entry: job.entryName,
           name: job.name,
@@ -2997,7 +3103,8 @@ async function main(stopState) {
           passed: true,
           outcome: "saved pass",
         };
-        return { ...row, duration_ms, counts, ended_at, host, ...(unaffected_since ? { unaffected_since } : {}) };
+        const since = unaffected_since ? { unaffected_since } : {};
+        return { ...row, duration_ms, counts, ...reportedFields(pass), ended_at, host, ...since };
       });
     }
     if (unaffected > 0) report.unaffected = unaffected;
